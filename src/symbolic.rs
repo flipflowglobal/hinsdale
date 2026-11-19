@@ -9,8 +9,8 @@
 //   - Access control pattern detection
 //   - Return value tracking
 
-use crate::cfg::{CFG, BasicBlock};
-use crate::disasm::{Disassembly, Instruction};
+use crate::cfg::CFG;
+use crate::disasm::Disassembly;
 use crate::types::{EvmType, TypeCtx, CalldataParam};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -119,7 +119,7 @@ impl Val {
                 (Val::Const(x), Val::Const(y)) => Val::Const(x & y),
                 // AND with address mask (20 bytes = 0xffffffffffffffffffffffffffffffffffffffff)
                 (Val::Const(x), fb) if x == 0xffffffffffffffff => Val::And(Box::new(Val::Const(x)), Box::new(fb)),
-                (fa, Val::Const(y)) if y == 0 => Val::Const(0),
+                (_fa, Val::Const(y)) if y == 0 => Val::Const(0),
                 (fa, fb) => Val::And(Box::new(fa), Box::new(fb)),
             },
             Val::Or(a, b) => match (a.fold(), b.fold()) {
@@ -489,7 +489,7 @@ impl<'a> SymExec<'a> {
 
         // Track memory writes for require/revert string recovery
         let mut mem: FxHashMap<u64, Val> = FxHashMap::default();
-        let mut revert_strings: FxHashMap<usize, String> = FxHashMap::default();
+        let _revert_strings: FxHashMap<usize, String> = FxHashMap::default();
 
         for &idx in &block.instructions {
             let ins = &instrs[idx];
@@ -693,7 +693,7 @@ impl<'a> SymExec<'a> {
 
                 // ── CALL FAMILY ──────────────────────────────────────────
                 0xf1 => {
-                    let gas   = stack.pop();
+                    let _gas   = stack.pop();
                     let to    = stack.pop();
                     let value = stack.pop();
                     let ofs   = stack.pop();
@@ -714,7 +714,7 @@ impl<'a> SymExec<'a> {
                     stack.push(Val::Unknown("callcode_result".into()));
                 }
                 0xf4 => {
-                    let gas = stack.pop();
+                    let _gas = stack.pop();
                     let to  = stack.pop();
                     let ofs = stack.pop();
                     let len = stack.pop();
@@ -729,7 +729,7 @@ impl<'a> SymExec<'a> {
                     stack.push(Val::Local(var));
                 }
                 0xfa => {
-                    let gas = stack.pop();
+                    let _gas = stack.pop();
                     let to  = stack.pop();
                     let ofs = stack.pop();
                     let len = stack.pop();

@@ -211,14 +211,14 @@ fn main() {
 
 fn print_disassembly(report: &hinsdale::HinsdaleReport) {
     println!("── DISASSEMBLY ───────────────────────────────────────────────────");
-    let jumpdest_set: std::collections::HashSet<usize> =
+    let _jumpdest_set: std::collections::HashSet<usize> =
         report.disassembly.jumpdests.iter().copied().collect();
 
     for ins in &report.disassembly.instructions {
         let marker = if ins.opcode == 0x5b { "◆" } else { " " };
         let imm = ins.imm.as_deref().map(|h| format!(" 0x{h}")).unwrap_or_default();
         // Flag jumps that target valid destinations
-        let jump_ann = if (ins.opcode == 0x56 || ins.opcode == 0x57) {
+        let jump_ann = if ins.opcode == 0x56 || ins.opcode == 0x57 {
             " ⤵"
         } else { "" };
         println!("  {marker} 0x{:04x}  {:02x}  {:<14}{}{}", ins.offset, ins.opcode, ins.mnemonic, imm, jump_ann);

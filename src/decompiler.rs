@@ -6,11 +6,11 @@
 //   3. structurize()          — convert IfGoto chains to if/else/require
 //   4. emit_solidity()        — render clean pseudo-Solidity
 
-use crate::cfg::{CFG, BlockType};
+use crate::cfg::CFG;
 use crate::disasm::Disassembly;
 use crate::signatures::SignatureReport;
-use crate::symbolic::{SymExec, SymStack, Stmt, BlockResult};
-use crate::types::{TypeCtx, StorageVar, CalldataParam, EvmType};
+use crate::symbolic::{SymExec, Stmt, BlockResult};
+use crate::types::{StorageVar, CalldataParam, EvmType};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -232,7 +232,7 @@ fn reconstruct_params(group: &FnGroup) -> Vec<ParamOut> {
         .collect();
     deduped.sort_by_key(|p| p.index);
 
-    deduped.iter().enumerate().map(|(i, p)| {
+    deduped.iter().enumerate().map(|(i, _p)| {
         let ty = type_list.get(i).cloned().unwrap_or(EvmType::Unknown);
         let ty_name = ty.solidity_name();
         let param_name = match &ty {

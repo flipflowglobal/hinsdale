@@ -310,21 +310,21 @@ pub extern "C" fn hins_batch_analyze(
 
     // Analyze all in parallel via rayon
     use rayon::prelude::*;
-    let results: Vec<*mut HinsdaleCtx> = inputs
+    let results: Vec<usize> = inputs
         .par_iter()
         .map(|s| {
             if s.ptr.is_null() || s.len == 0 {
-                return std::ptr::null_mut();
+                return 0usize;
             }
             let slice  = unsafe { std::slice::from_raw_parts(s.ptr, s.len) };
             let report = analyze(slice);
-            Box::into_raw(Box::new(HinsdaleCtx(report)))
+            Box::into_raw(Box::new(HinsdaleCtx(report))) as usize
         })
         .collect();
 
     // Copy results into caller-provided output array
     for (i, ctx_ptr) in results.iter().enumerate() {
-        unsafe { *out_ctxs.add(i) = *ctx_ptr; }
+        unsafe { *out_ctxs.add(i) = *ctx_ptr as *mut HinsdaleCtx; }
     }
 
     results.len() as u32

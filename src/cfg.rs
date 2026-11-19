@@ -9,7 +9,7 @@
 //     - JUMPI -> target + fallthrough
 //     - others -> fallthrough only
 
-use crate::disasm::{Disassembly, Instruction};
+use crate::disasm::Disassembly;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
