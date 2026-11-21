@@ -180,6 +180,96 @@ The Rust binary runs in a single linear pass for disassembly (O(n) in bytecode s
 
 ---
 
+## Assembler — bytecode out, not just in
+
+Hinsdale reads bytecode; `src/asm.rs` writes it. The two share `opcodes.rs`,
+which makes them exact inverses and gives a round-trip invariant that fuzzes
+both directions at once:
+
+```
+assemble(to_asm_source(disassemble(x))) == x     for any bytes x
+```
+
+```bash
+# source -> runtime hex (jump targets validated)
+hinsdale-cli --asm examples/minimal_proxy.evm
+
+# source -> deployable init code (13-byte constructor + runtime)
+hinsdale-cli --asm examples/minimal_proxy.evm --deploy
+
+# ... and the resolved label table
+hinsdale-cli --asm examples/minimal_proxy.evm --asm-labels
+
+# bytecode -> assembler source
+hinsdale-cli --to-asm 6080604052...
+hinsdale-cli --to-asm --annotate <hex>     # with offsets, for reading only
+```
+
+Assembly goes to stdout and the summary to stderr, so the hex pipes straight
+into a transaction without filtering.
+
+### Syntax
+
+```
+; comment                   both `;` and `//` run to end of line
+loop:                       label; may sit on its own line or before an instr
+PUSH1 0x20                  explicit width, operand left-padded
+PUSH 0x20                   width inferred from the operand
+PUSH loop                   operand is a label, width settled during layout
+JUMPI                       no operand
+.byte 0xfe                  raw bytes of any length
+```
+
+Operands take `0x` hex, bare decimal, or a label name.
+
+### What it guarantees
+
+- **Label layout reaches a fixed point.** Widening one label-referencing PUSH
+  shifts every later label, which can force another PUSH wider in turn, so
+  widths are iterated until stable rather than assigned in one pass. Widths
+  only grow and cap at 32, so it terminates; `--asm-labels` reports how many
+  passes it took.
+- **Constant jump targets must be JUMPDESTs.** Every JUMP/JUMPI preceded by a
+  constant PUSH is checked, using the same resolution rule as the CFG builder.
+  The error names what is actually at the target:
+  `JUMP at offset 0x0002 targets 0x0003, which is not a JUMPDEST — it is byte
+  0x00 (STOP)`. Computed targets are not checked, because they are not
+  statically known — a floor on soundness, not a completeness claim.
+- **Every input byte round-trips.** Invalid opcodes, trailing CBOR metadata and
+  a PUSH whose immediate is cut off by the end of the code all come back out
+  as `.byte`.
+
+Non-goals: no expressions, no macros, and no stack-balance checking. Stack
+depth is not statically decidable across computed jumps, and a heuristic check
+would reject correct hand-written code, so it is left out rather than shipped
+unsound.
+
+### Verification
+
+```bash
+cargo test --release                              # 38 tests
+node contracts/scripts/verify-asm.mjs             # deploy it in a real EVM
+```
+
+The unit tests are exhaustive where exhaustion is cheap — every one of the 256
+opcodes, all 65536 two-byte programs, every PUSH width both complete and
+truncated — plus 2000 seeded-random cases. The integration tests use real
+artifacts: `examples/minimal_proxy.evm` must assemble to the canonical EIP-1167
+minimal proxy byte for byte, and solc 0.8.26 runtime output must round-trip.
+
+`verify-asm.mjs` goes further and runs the init code in a Cancun EVM: a
+deployer prelude with a wrong length or offset assembles cleanly and still
+bricks the deployment, so the only real check is deploying it. For the proxy
+example it then proves the deployed code relays calls, return data and reverts.
+
+### Scope
+
+This is an assembler, not a compiler. For contracts with real control flow, use
+solc — see `contracts/` — and use Hinsdale to audit what it produced. Hand-written
+bytecode earns its place for the few things solc compiles badly: EIP-1167 clones,
+CREATE2 factory stubs, and gas-critical paths where the Solidity prologue is pure
+overhead.
+
 ## Integration with Aureon
 
 ```python

@@ -251,3 +251,21 @@ pub fn is_push(byte: u8) -> bool {
 pub fn push_size(byte: u8) -> u8 {
     if is_push(byte) { byte - 0x5f } else { 0 }
 }
+
+/// Reverse lookup: mnemonic → opcode byte.
+///
+/// `lookup` is total over all 256 bytes, so inverting it is a scan. Invalid
+/// bytes all share the mnemonic "UNKNOWN" and are excluded, which keeps the
+/// mapping injective — `asm::tests::mnemonics_are_unique` asserts that.
+/// Case-insensitive, so both `PUSH1` and `push1` resolve.
+pub fn from_mnemonic(name: &str) -> Option<u8> {
+    (0u8..=0xff).find(|&b| {
+        let op = lookup(b);
+        op.category != OpcodeCategory::Invalid && op.mnemonic.eq_ignore_ascii_case(name)
+    })
+}
+
+/// Number of immediate bytes that follow `byte` in the instruction stream.
+pub fn immediate_bytes(byte: u8) -> usize {
+    lookup(byte).imm_bytes as usize
+}

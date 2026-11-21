@@ -22,6 +22,14 @@ fn usage() {
 ║  --security-only security report only                        ║
 ║  --sigs-only     function signatures only                     ║
 ║  --summary       one-line summary                             ║
+║                                                               ║
+║  ASSEMBLER                                                    ║
+║  hinsdale-cli --asm <file.evm>        # source -> runtime hex ║
+║  hinsdale-cli --asm <file.evm> --deploy  # wrap in a deployer ║
+║  hinsdale-cli --to-asm <hex>          # bytecode -> source    ║
+║  --asm-labels    also print the resolved label table          ║
+║  --annotate      with --to-asm, add offset comments (not      ║
+║                  reassemblable; for reading only)             ║
 ╚═══════════════════════════════════════════════════════════════╝"
     );
 }
@@ -41,6 +49,38 @@ fn main() {
     let security_only = args.iter().any(|a| a == "--security-only");
     let sigs_only     = args.iter().any(|a| a == "--sigs-only");
     let summary_only  = args.iter().any(|a| a == "--summary");
+
+    // ── Assembler modes ──────────────────────────────────────────────────
+    // These run before any bytecode is read: --asm consumes source, not hex.
+    if let Some(pos) = args.iter().position(|a| a == "--asm") {
+        let path = args.get(pos + 1).unwrap_or_else(|| {
+            eprintln!("[ERROR] --asm requires a path to an assembly source file");
+            process::exit(1);
+        });
+        run_assembler(path, args.iter().any(|a| a == "--deploy"),
+                      args.iter().any(|a| a == "--asm-labels"));
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--to-asm") {
+        let annotate = args.iter().any(|a| a == "--annotate");
+        let src_arg  = args.get(pos + 1).filter(|a| !a.starts_with('-'));
+        let hex_text = match src_arg {
+            Some(h) => h.clone(),
+            None => {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf).unwrap_or_default();
+                buf
+            }
+        };
+        let code = hinsdale::parse_hex(&hex_text).unwrap_or_else(|e| {
+            eprintln!("[ERROR] {e}");
+            process::exit(1);
+        });
+        let dis = hinsdale::disasm::disassemble(&code);
+        print!("{}", hinsdale::asm::to_asm_source(&dis, annotate));
+        return;
+    }
 
     // Determine input source
     let bytecode: Vec<u8> = {
@@ -224,4 +264,63 @@ fn print_disassembly(report: &hinsdale::HinsdaleReport) {
         println!("  {marker} 0x{:04x}  {:02x}  {:<14}{}{}", ins.offset, ins.opcode, ins.mnemonic, imm, jump_ann);
     }
     println!();
+}
+
+/// Assemble a source file, optionally wrapping the result in a deployer.
+///
+/// Prints the hex to stdout and a summary to stderr, so the hex can be piped
+/// straight into a transaction without filtering.
+fn run_assembler(path: &str, deploy: bool, show_labels: bool) {
+    let src = std::fs::read_to_string(PathBuf::from(path)).unwrap_or_else(|e| {
+        eprintln!("[ERROR] Cannot read {path}: {e}");
+        process::exit(1);
+    });
+
+    let assembled = match hinsdale::asm::assemble(&src) {
+        Ok(a) => a,
+        Err(errors) => {
+            eprintln!("[ERROR] assembly failed ({} problem(s)):", errors.len());
+            for e in &errors {
+                eprintln!("  {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let runtime_len = assembled.bytecode.len();
+
+    let output = if deploy {
+        match hinsdale::asm::wrap_deployer(&assembled.bytecode) {
+            Ok(init) => init,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        assembled.bytecode.clone()
+    };
+
+    println!("{}", hex::encode(&output));
+
+    eprintln!("── ASSEMBLED ────────────────────────────────────────────────────");
+    eprintln!("  Runtime         : {runtime_len} bytes");
+    if deploy {
+        eprintln!("  Init code       : {} bytes (13-byte deployer + runtime)", output.len());
+    }
+    eprintln!("  JUMPDESTs       : {}", assembled.jumpdests.len());
+    eprintln!("  Labels          : {}", assembled.labels.len());
+    eprintln!("  Layout passes   : {}", assembled.passes);
+    eprintln!("  EIP-170 headroom: {} bytes",
+              hinsdale::asm::MAX_RUNTIME_SIZE.saturating_sub(runtime_len));
+
+    if show_labels && !assembled.labels.is_empty() {
+        let mut pairs: Vec<_> = assembled.labels.iter().collect();
+        pairs.sort_by_key(|(_, off)| **off);
+        eprintln!("── LABELS ───────────────────────────────────────────────────────");
+        for (name, off) in pairs {
+            let is_dest = assembled.bytecode.get(*off) == Some(&0x5b);
+            eprintln!("  {:#06x}  {name}{}", off, if is_dest { "" } else { "   (not a JUMPDEST)" });
+        }
+    }
 }

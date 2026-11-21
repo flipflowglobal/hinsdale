@@ -8,6 +8,7 @@ pub mod security;
 pub mod types;
 pub mod symbolic;
 pub mod decompiler;
+pub mod asm;
 pub mod ffi;
 
 use serde::{Deserialize, Serialize};
