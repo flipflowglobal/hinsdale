@@ -18,8 +18,10 @@ bytecode (hex / bytes)
  │  disasm.rs   ──  linear sweep + JUMPDEST map        │
  │  cfg.rs      ──  basic block CFG + edge resolution  │
  │  signatures.rs── dispatcher pattern → selectors     │
- │  security.rs ──  reentrancy / selfdestruct / etc    │
+ │  dataflow.rs ──  liveness + abstract interpretation │
+ │  security.rs ──  detectors over dataflow facts      │
  │  decompiler.rs── symbolic stack → pseudo-Solidity   │
+ │  asm.rs      ──  assembler: source → bytecode       │
  │  lib.rs      ──  full pipeline + JSON output        │
  └─────────────────────────────────────────────────────┘
       │  JSON (subprocess pipe)
@@ -28,7 +30,7 @@ bytecode (hex / bytes)
  │          PYTHON WRAPPER (hinsdale.py)               │
  │                                                     │
  │  HinsdaleReport dataclass with convenience props   │
- │  Pure-Python fallback (disasm + basic sigs)         │
+ │  Pure-Python fallback (disasm + sigs, NO security)  │
  │  CLI with --json / --disasm-only / --sigs-only      │
  └─────────────────────────────────────────────────────┘
 ```
@@ -117,15 +119,19 @@ print(r.pseudo_source)
 # Function signatures
 for fn in r.functions:
     print(fn.selector, fn.known_name)
-# 0x839006f2  flash(address,uint256)
+# 0x0b187dd3  flash(address,uint256)
 # 0x1b11d0ff  executeOperation(address,uint256,uint256,address,bytes)
 
 # Security findings
 for f in r.findings:
     print(f.severity, f.title)
 
-# Risk score
-print(r.risk_score)  # 0-100
+# Risk score: 0-100, or None if security analysis did not run
+print(r.risk_score)
+print(r.analyzed)    # False on the Python fallback
+
+# Refuse the fallback anywhere an absence of findings will be trusted
+h = Hinsdale(strict=True)       # raises if hinsdale-cli cannot be found
 
 # Raw disassembly
 for ins in r.disassembly.instructions[:10]:
@@ -147,13 +153,38 @@ r = h.analyze_file("contract.hex")
 
 ### Function Signatures
 - Dispatcher pattern: `PUSH4 selector → EQ → JUMPI`
-- 60+ built-in 4-byte selectors (ERC-20, ERC-721, Aave V3, Uniswap V3, Ownable)
+- 54 built-in selectors (ERC-20/721/1155, Ownable, UUPS, Aave V2/V3, Uniswap V2/V3) —
+  a small curated table, not a 4byte.directory mirror. Unknown selectors are
+  reported as unknown. Every entry is checked against keccak256 of its
+  signature by `tests/selectors.rs`.
 - Event topic recovery from `PUSH32 → LOG` patterns
 - Jump target resolution
 
 ### Security Analysis
-- Reentrancy: SSTORE after CALL without prior SSTORE (violates CEI)
-- Unchecked CALL return (POP after CALL)
+
+Path-based checks run on an abstract interpreter (`src/dataflow.rs`) that
+explores from offset 0, follows both arms of every branch, and tracks return
+addresses on the stack so internal-function returns resolve:
+
+- **Reentrancy** — a storage write that executes after a gas-forwarding
+  external call *on the same path*. Not flagged: calls limited to the 2300-gas
+  stipend (including solc's `transfer` encoding), and writes that only release
+  a reentrancy guard taken before the call. A write to any other slot after
+  the call is still flagged, guard or not.
+- **Unchecked call return** — the success flag is discarded on every path
+  without ever feeding a branch, comparison, store or return.
+- **Coverage is reported, not assumed.** If exploration loses a path (an
+  unresolvable jump, a state cap), the report says so with a
+  `DATAFLOW_INCOMPLETE` finding and `dataflow_complete: false`. An absence of
+  findings is only meaningful when coverage is complete.
+
+Only bytes that can execute are analyzed. Code after a terminator with no
+JUMPDEST to enter it is data, and the compiler's CBOR metadata tail is
+excluded — unless control flow actually jumps into it, so code hidden in fake
+"metadata" is still seen.
+
+Pattern checks over executable bytes:
+
 - SELFDESTRUCT with/without access control
 - DELEGATECALL with calldata-derived address (arbitrary code exec)
 - tx.origin used for authentication
@@ -247,7 +278,7 @@ unsound.
 ### Verification
 
 ```bash
-cargo test --release                              # 38 tests
+cargo test                                        # see Testing below
 node contracts/scripts/verify-asm.mjs             # deploy it in a real EVM
 ```
 
@@ -290,6 +321,25 @@ for fn in r.functions:
 
 ---
 
+## Testing
+
+```bash
+cargo test                          # Rust: assembler, detectors, selectors (62)
+python3 python/test_hinsdale.py     # Python wrapper (8)
+node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
+node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM
+```
+
+Run `cargo test` in the default dev profile, **not** `--release`. The release
+profile sets `panic = "abort"` — deliberately, since unwinding across the C
+FFI boundary is undefined behaviour — and the test harness needs `unwind`.
+Under `--release` the two can link against each other depending on what is
+cached, and the build fails before any test runs. A failing build reports no
+failing tests, so it can pass for a green run if you only read the summary.
+
+The detector tests were mutation-checked: each dataflow rule was broken on
+purpose and confirmed to fail the test written for it.
+
 ## Files
 
 ```
@@ -302,11 +352,23 @@ hinsdale/
 │   ├── opcodes.rs                # Complete EVM opcode table
 │   ├── disasm.rs                 # Linear sweep disassembler
 │   ├── cfg.rs                    # Control-flow graph builder
-│   ├── signatures.rs             # Function selector recovery
-│   ├── security.rs               # Security pattern analyzer
-│   └── decompiler.rs             # Symbolic decompiler
+│   ├── signatures.rs             # Selector recovery + verified selector table
+│   ├── dataflow.rs               # Liveness + abstract interpretation
+│   ├── security.rs               # Detectors over dataflow facts
+│   ├── symbolic.rs, types.rs     # Symbolic executor used by the decompiler
+│   ├── decompiler.rs             # Pseudo-Solidity output
+│   ├── asm.rs                    # Assembler (tests in asm/tests.rs)
+│   └── ffi.rs                    # C ABI for the Cython binding
 ├── python/
-│   └── hinsdale.py               # Python wrapper + CLI + fallback
-└── tests/
-    └── test_aureon.py            # Integration test (real Aureon bytecode)
+│   ├── hinsdale.py               # Python wrapper + CLI + fallback
+│   ├── hinsdale_cy.py            # Cython-first wrapper
+│   └── test_hinsdale.py          # Wrapper tests
+├── cython/_hinsdale.pyx          # Cython binding over ffi.rs
+├── tests/
+│   ├── asm_real_bytecode.rs      # Assembler vs canonical EIP-1167 and solc output
+│   ├── security_detectors.rs     # Detectors vs fixtures + hand-assembled cases
+│   ├── selectors.rs              # Selector table vs keccak256
+│   └── fixtures/                 # Real solc 0.8.26 runtime bytecode
+├── examples/minimal_proxy.evm    # EIP-1167 clone, assembles byte-exact
+└── contracts/                    # Solidity sources, deploy + verify scripts
 ```

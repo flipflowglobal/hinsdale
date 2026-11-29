@@ -30,7 +30,8 @@ pub struct Disassembly {
     pub instruction_count: usize,
 }
 
-/// Disassemble raw bytes (parallel-capable over chunks, merged here).
+/// Disassemble raw bytes in a single linear sweep. Accounts for every input
+/// byte, including a PUSH immediate cut short by the end of the code.
 pub fn disassemble(bytecode: &[u8]) -> Disassembly {
     let mut instructions = Vec::with_capacity(bytecode.len() / 2);
     let mut jumpdests: Vec<usize> = Vec::new();

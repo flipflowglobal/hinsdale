@@ -30,7 +30,7 @@ pub struct HinsdaleReport {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Metadata {
     pub bytecode_len:     usize,
-    pub is_runtime:       bool,    // heuristic: starts with PUSH1 0x60 PUSH1 0x40
+    pub is_runtime:       bool,    // heuristic: first bytes 60 80 60 (PUSH1 0x80 PUSH1 …), the solc prologue
     pub solc_version_hint: Option<String>,
     pub is_proxy:         bool,
     pub is_erc20_like:    bool,
