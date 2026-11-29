@@ -1,0 +1,350 @@
+//! Regression tests for the security detectors.
+//!
+//! Two kinds of evidence:
+//!
+//!   * real solc 0.8.26 output for contracts whose flaw is known by
+//!     construction (contracts/fixtures/DetectorFixtures.sol), and
+//!   * hand-assembled programs that isolate one rule each, including the
+//!     cases built to fool it.
+//!
+//! Before the dataflow rewrite, three of these fixtures were mis-reported:
+//! ReentrantVault scored 0, UncheckedCall's flaw went unseen, and
+//! TimestampGate reported a CREATE2 that existed only in its metadata hash.
+
+use hinsdale::asm::assemble;
+use hinsdale::security::{analyze_security, SecurityReport, Severity};
+use hinsdale::disasm::disassemble;
+
+fn report_hex(hex_text: &str) -> SecurityReport {
+    let code = hex::decode(hex_text.trim()).expect("fixture must be hex");
+    analyze_security(&disassemble(&code))
+}
+
+fn report_asm(src: &str) -> SecurityReport {
+    let a = assemble(src).unwrap_or_else(|e| panic!("test program failed to assemble: {e:?}"));
+    analyze_security(&disassemble(&a.bytecode))
+}
+
+fn patterns(r: &SecurityReport) -> Vec<&str> {
+    r.findings.iter().map(|f| f.pattern.as_str()).collect()
+}
+
+fn has(r: &SecurityReport, pattern: &str) -> bool {
+    r.findings.iter().any(|f| f.pattern == pattern)
+}
+
+fn severity_of(r: &SecurityReport, pattern: &str) -> Option<Severity> {
+    r.findings.iter().find(|f| f.pattern == pattern).map(|f| f.severity.clone())
+}
+
+// ── Real compiler output ──────────────────────────────────────────────────
+
+#[test]
+fn reentrant_vault_is_flagged() {
+    let r = report_hex(include_str!("fixtures/reentrant_vault.runtime.hex"));
+    assert_eq!(severity_of(&r, "SSTORE_AFTER_CALL"), Some(Severity::High), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+    // require(ok) checks the call, so it must not also be reported unchecked.
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+#[test]
+fn unchecked_call_is_flagged() {
+    let r = report_hex(include_str!("fixtures/unchecked_call.runtime.hex"));
+    assert_eq!(severity_of(&r, "UNCHECKED_CALL"), Some(Severity::Medium), "got {:?}", patterns(&r));
+}
+
+#[test]
+fn metadata_bytes_are_not_reported_as_code() {
+    let r = report_hex(include_str!("fixtures/timestamp_gate.runtime.hex"));
+    assert!(!has(&r, "CREATE2"), "CREATE2 came from the metadata hash: {:?}", patterns(&r));
+    assert!(!r.has_create2);
+    assert!(r.metadata_start.is_some(), "solc metadata tail should be identified");
+    // The real finding survives.
+    assert!(has(&r, "TIMESTAMP_DEPENDENCY"));
+}
+
+#[test]
+fn arbitrary_delegatecall_is_critical() {
+    let r = report_hex(include_str!("fixtures/arbitrary_delegate.runtime.hex"));
+    assert_eq!(severity_of(&r, "DELEGATECALL"), Some(Severity::Critical), "got {:?}", patterns(&r));
+}
+
+#[test]
+fn tx_origin_and_selfdestruct_still_detected() {
+    let r = report_hex(include_str!("fixtures/tx_origin_auth.runtime.hex"));
+    assert!(has(&r, "TX_ORIGIN_AUTH"));
+    let r = report_hex(include_str!("fixtures/destructible.runtime.hex"));
+    assert_eq!(severity_of(&r, "SELFDESTRUCT"), Some(Severity::Critical));
+}
+
+/// The receiver writes storage after its external calls — the nonReentrant
+/// modifier releases its lock — and must NOT be reported as reentrant.
+#[test]
+fn guarded_receiver_has_no_false_positives() {
+    let r = report_hex(include_str!("fixtures/hinsdale_receiver.runtime.hex"));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "guard release misread as reentrancy: {:?}", patterns(&r));
+    assert!(!has(&r, "UNCHECKED_CALL"), "every call is checked: {:?}", patterns(&r));
+    assert!(!has(&r, "DATAFLOW_INCOMPLETE"), "full coverage expected: {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+    assert_eq!(r.unresolved_jumps, 0);
+}
+
+// ── Isolated rules, hand-assembled ────────────────────────────────────────
+
+/// value-transfer CALL to msg.sender forwarding all gas: [success] on stack.
+const CALL_ALL_GAS: &str = "
+    PUSH0
+    PUSH0
+    PUSH0
+    PUSH0
+    PUSH1 0x01
+    CALLER
+    GAS
+    CALL
+";
+
+const REQUIRE_SUCCESS: &str = "
+    ISZERO
+    PUSH fail
+    JUMPI
+";
+
+const FAIL_BLOCK: &str = "
+fail:
+    JUMPDEST
+    PUSH0
+    PUSH0
+    REVERT
+";
+
+#[test]
+fn write_after_call_is_reentrancy() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH0               ; value
+        PUSH0
+        CALLDATALOAD        ; key: a mapping-style computed slot
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+#[test]
+fn write_before_call_is_not_reentrancy() {
+    let r = report_asm(&format!("
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE              ; effect first ...
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        STOP                ; ... interaction last
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+#[test]
+fn releasing_a_reentrancy_guard_is_not_reentrancy() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE              ; lock = 2 (entered)
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE              ; lock = 1 (released) — same constant slot
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "guard release flagged: {:?}", patterns(&r));
+}
+
+/// A guard must not become a blanket excuse: writing any OTHER slot after the
+/// call is still a CEI violation, even inside a guarded function.
+#[test]
+fn guard_does_not_excuse_other_writes() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE              ; lock taken
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH1 0x03
+        SSTORE              ; a different slot, after the call
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "write to slot 3 should be flagged: {:?}", patterns(&r));
+}
+
+#[test]
+fn stipend_call_cannot_reenter() {
+    let r = report_asm(&format!("
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH1 0x01
+        CALLER
+        PUSH2 0x08fc        ; 2300 gas: the send/transfer stipend
+        CALL
+        {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "2300-gas call cannot re-enter: {:?}", patterns(&r));
+}
+
+/// solc compiles `payable(x).transfer(v)` with gas = iszero(v) * 2300. The
+/// bound must survive that arithmetic.
+#[test]
+fn solc_transfer_gas_expression_is_a_stipend() {
+    let r = report_asm(&format!("
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        CALLVALUE
+        CALLER
+        CALLVALUE
+        ISZERO
+        PUSH2 0x08fc
+        MUL                 ; gas = iszero(value) * 2300  ≤ 2300
+        CALL
+        {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "transfer() pattern misread: {:?}", patterns(&r));
+}
+
+#[test]
+fn popped_success_is_unchecked() {
+    let r = report_asm(&format!("{CALL_ALL_GAS}\nPOP\nSTOP"));
+    assert!(has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+#[test]
+fn branched_on_success_is_checked() {
+    let r = report_asm(&format!("{CALL_ALL_GAS} {REQUIRE_SUCCESS}\nSTOP\n{FAIL_BLOCK}"));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+#[test]
+fn returned_success_is_checked() {
+    // Handing the flag back to the caller is a use, not a discard.
+    let r = report_asm(&format!("{CALL_ALL_GAS}\nPUSH0\nMSTORE\nPUSH1 0x20\nPUSH0\nRETURN"));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// The success flag survives DUP/SWAP shuffling: discarding one copy while
+/// branching on another is still checked.
+#[test]
+fn checked_copy_counts_even_if_original_is_popped() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        DUP1
+        POP                 ; drop a copy
+        {REQUIRE_SUCCESS}   ; branch on the original
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Internal functions return through a jump whose target is a value on the
+/// stack. The interpreter must track that return address and follow it;
+/// otherwise every call inside a helper is invisible.
+#[test]
+fn follows_internal_function_return_jumps() {
+    let src = "
+        PUSH back           ; return address
+        PUSH helper
+        JUMP
+    back:
+        JUMPDEST            ; [success]
+        POP                 ; discarded by the caller
+        STOP
+    helper:
+        JUMPDEST            ; [ret]
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH1 0x01
+        CALLER
+        GAS
+        CALL                ; [ret, success]
+        SWAP1               ; [success, ret]
+        JUMP                ; computed jump back to `back`
+    ";
+    let r = report_asm(src);
+    assert!(has(&r, "UNCHECKED_CALL"), "return jump not followed: {:?}", patterns(&r));
+    assert_eq!(r.unresolved_jumps, 0);
+    assert!(!has(&r, "DATAFLOW_INCOMPLETE"));
+}
+
+/// A jump whose target genuinely cannot be known must be reported as a
+/// coverage gap, and a flag still live at that point must not be flagged.
+#[test]
+fn unknown_jump_target_is_reported_not_guessed() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        PUSH0
+        CALLDATALOAD        ; target chosen by the caller
+        JUMP
+    "));
+    assert!(r.unresolved_jumps > 0);
+    assert!(!has(&r, "UNCHECKED_CALL"),
+        "flag escaped through an unknown jump; its fate is unknown: {:?}", patterns(&r));
+}
+
+/// Adversarial: hide a SELFDESTRUCT inside bytes shaped exactly like a solc
+/// metadata tail, then jump into it. Blindly stripping the tail would hide
+/// the opcode; the analyzer must notice that control flow enters the region.
+#[test]
+fn code_hidden_in_fake_metadata_is_still_analyzed() {
+    let src = "
+        PUSH hidden
+        JUMP
+        .byte 0xfe
+        .byte 0xa264697066735822        ; map(2), \"ipfs\", bytes(34)
+        .byte 0x1220                    ; multihash prefix
+        .byte 0x00000000000000000000    ; hash bytes ...
+    hidden:
+        JUMPDEST                        ; ... with code planted inside
+        CALLER
+        SELFDESTRUCT
+        .byte 0x00000000000000000000000000000000000000   ; rest of the 34
+        .byte 0x64736f6c6343000808      ; \"solc\", bytes(3) 0.8.8
+        .byte 0x0033                    ; metadata length
+    ";
+    let r = report_asm(src);
+    assert!(r.metadata_start.is_none(), "region entered by a jump must not be stripped");
+    assert!(has(&r, "SELFDESTRUCT"), "hidden SELFDESTRUCT missed: {:?}", patterns(&r));
+}
+
+/// Bytes after a terminator with no JUMPDEST can never execute.
+#[test]
+fn unreachable_bytes_are_ignored() {
+    let r = report_asm("
+        STOP
+        CALLER
+        SELFDESTRUCT        ; dead: nothing can reach it
+    ");
+    assert!(!has(&r, "SELFDESTRUCT"), "dead code reported: {:?}", patterns(&r));
+}

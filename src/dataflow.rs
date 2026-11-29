@@ -1,0 +1,571 @@
+// src/dataflow.rs — Abstract interpretation for the security analyzer
+//
+// The pattern detectors in security.rs originally scanned instructions in file
+// order with fixed look-back windows. Compiled code is not laid out in
+// execution order, so those windows both missed real bugs (a textbook
+// reentrancy scored risk 0) and invented fake ones (opcode bytes inside the
+// CBOR metadata tail were reported as CREATE2). This module answers the two
+// questions they actually needed:
+//
+//   1. Which bytes can execute at all?          → `live`
+//   2. Where do values flow along real paths?   → `calls`, `reentrancy`, ...
+//
+// Abstract domain
+// ---------------
+// Each stack slot holds one of:
+//   Const(n)   a PUSH immediate that fits in 64 bits — enough for every jump
+//              target, so return addresses pushed before an internal call are
+//              tracked and "computed" return jumps resolve
+//   Le(n)      some value known to be ≤ n (comparison results, masks, and the
+//              2300-gas stipend expression solc emits for `transfer`)
+//   Gas        the result of GAS — a call forwarding everything
+//   Call(id)   the success flag pushed by external call `id`
+//   Calldata   anything derived from CALLDATALOAD
+//   Unknown
+//
+// Arithmetic on constants deliberately does NOT fold. A loop counter that
+// folded would yield a new state every iteration and never converge; solc
+// never computes jump targets arithmetically, so nothing is lost.
+//
+// Exploration starts at offset 0 with an empty stack and follows both arms of
+// every JUMPI. States are deduplicated per instruction and capped, so the
+// analysis always terminates; when a cap is hit or a jump target cannot be
+// resolved, the result says so (`complete`, `unresolved_jumps`) instead of
+// pretending to full coverage.
+
+use crate::disasm::Disassembly;
+use crate::opcodes::{lookup, OpcodeCategory};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use std::hash::{Hash, Hasher};
+
+/// Distinct abstract states admitted per instruction before exploration of
+/// that point stops. Internal helpers called from many sites need headroom:
+/// each call site arrives with a different return address on the stack.
+const MAX_STATES_PER_PC: usize = 256;
+/// Hard ceiling on interpreted instructions across the whole run.
+const MAX_STEPS: usize = 2_000_000;
+/// EVM stack limit; deeper abstract stacks are not real executions.
+const MAX_STACK: usize = 1024;
+/// Gas at or below this cannot re-enter: the stipend is too small to SSTORE.
+const STIPEND: u64 = 2300;
+/// Constant-key slots remembered as written before a call (guard detection).
+const MAX_PRE_SLOTS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum V {
+    Const(u64),
+    Le(u64),
+    Gas,
+    Call(u16),
+    Calldata,
+    Unknown,
+}
+
+impl V {
+    fn upper_bound(self) -> Option<u64> {
+        match self {
+            V::Const(n) | V::Le(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// What the interpreter learned about one external call instruction.
+#[derive(Debug, Clone)]
+pub struct CallFact {
+    pub offset:   usize,
+    pub opcode:   u8,
+    /// The interpreter reached this instruction on at least one path.
+    pub reached:  bool,
+    /// The success flag was consumed by something other than POP/DUP/SWAP —
+    /// a branch, a comparison, a store, a return.
+    pub used:     bool,
+    /// The flag was still live when exploration lost track of the path
+    /// (unresolved jump, state cap). Its fate is unknown, so it is not flagged.
+    pub escaped:  bool,
+    /// Every reaching path passed at most the 2300-gas stipend.
+    pub stipend_only: bool,
+    /// The call target derives from calldata on some reaching path.
+    pub target_from_calldata: bool,
+}
+
+/// A storage write that executes after an external call on the same path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReentrancyFact {
+    pub call_offset:   usize,
+    pub sstore_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Facts {
+    /// Per instruction index: can this instruction ever execute?
+    pub live:             Vec<bool>,
+    /// Byte offset where a CBOR metadata tail begins, when one was excluded.
+    pub metadata_start:   Option<usize>,
+    pub calls:            Vec<CallFact>,
+    pub reentrancy:       Vec<ReentrancyFact>,
+    /// Constant jump targets that do not land on a JUMPDEST, plus targets the
+    /// interpreter could not resolve to a constant at all.
+    pub unresolved_jumps: usize,
+    /// False when a state cap or the step budget cut exploration short.
+    pub complete:         bool,
+}
+
+impl Facts {
+    pub fn call(&self, offset: usize) -> Option<&CallFact> {
+        self.calls.iter().find(|c| c.offset == offset)
+    }
+}
+
+fn is_terminator(op: u8) -> bool {
+    matches!(op, 0x00 | 0x56 | 0xf3 | 0xfd | 0xfe | 0xff)
+        || lookup(op).category == OpcodeCategory::Invalid
+}
+
+fn is_external_call(op: u8) -> bool {
+    matches!(op, 0xf1 | 0xf2 | 0xf4 | 0xfa)
+}
+
+/// Rebuild the raw bytes from a disassembly. Exact, because the disassembler
+/// accounts for every input byte — including partial PUSH immediates.
+fn reconstruct(dis: &Disassembly) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dis.total_bytes);
+    for ins in &dis.instructions {
+        out.push(ins.opcode);
+        if let Some(h) = &ins.imm {
+            out.extend(hex::decode(h).unwrap_or_default());
+        }
+    }
+    out
+}
+
+/// Locate a Solidity/Vyper CBOR metadata tail: the final two bytes give its
+/// length, and it must parse as a CBOR map whose first key is one of the
+/// strings compilers actually emit. Requiring the key keeps arbitrary
+/// trailing code from being mistaken for metadata.
+fn find_metadata(code: &[u8]) -> Option<usize> {
+    let n = code.len();
+    if n < 4 {
+        return None;
+    }
+    let len = u16::from_be_bytes([code[n - 2], code[n - 1]]) as usize;
+    if len < 6 || len + 2 > n {
+        return None;
+    }
+    let start = n - 2 - len;
+    let meta = &code[start..n - 2];
+
+    // Map with 1..=5 entries.
+    if !(0xa1..=0xa5).contains(&meta[0]) {
+        return None;
+    }
+    // First key: short text string (major type 3, length ≤ 23).
+    let key_hdr = meta[1];
+    if !(0x60..=0x77).contains(&key_hdr) {
+        return None;
+    }
+    let key_len = (key_hdr - 0x60) as usize;
+    let key = meta.get(2..2 + key_len)?;
+    match key {
+        b"ipfs" | b"bzzr0" | b"bzzr1" | b"solc" | b"experimental" | b"vyper" => Some(start),
+        _ => None,
+    }
+}
+
+// ── Liveness ──────────────────────────────────────────────────────────────
+
+/// Bytes after a terminator cannot execute until the next JUMPDEST: control
+/// cannot fall through a terminator, and every jump must land on a JUMPDEST.
+/// This is exact for the EVM, not a heuristic. The metadata tail is excluded
+/// separately because hash bytes inside it can decode as 0x5b and "revive".
+fn linear_live(dis: &Disassembly, metadata_start: Option<usize>) -> Vec<bool> {
+    let mut live = Vec::with_capacity(dis.instructions.len());
+    let mut reachable = true;
+    for ins in &dis.instructions {
+        if metadata_start.is_some_and(|m| ins.offset >= m) {
+            live.push(false);
+            continue;
+        }
+        if ins.opcode == 0x5b {
+            reachable = true;
+        }
+        live.push(reachable);
+        if is_terminator(ins.opcode) {
+            reachable = false;
+        }
+    }
+    live
+}
+
+// ── Interpreter ───────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct State {
+    pc:         usize,          // instruction index
+    stack:      Vec<V>,
+    after_call: Option<u16>,    // most recent re-entrant call on this path
+    pre_slots:  Vec<u64>,       // constant keys SSTOREd before that call
+}
+
+impl State {
+    fn fingerprint(&self) -> u64 {
+        let mut h = FxHasher::default();
+        self.stack.hash(&mut h);
+        self.after_call.hash(&mut h);
+        self.pre_slots.hash(&mut h);
+        h.finish()
+    }
+
+    fn pop(&mut self) -> V {
+        self.stack.pop().unwrap_or(V::Unknown)
+    }
+}
+
+struct Interp<'a> {
+    dis:        &'a Disassembly,
+    index_of:   FxHashMap<usize, usize>,   // byte offset → instruction index
+    jumpdests:  FxHashSet<usize>,
+    call_id:    FxHashMap<usize, u16>,     // instruction index → call id
+    calls:      Vec<CallFact>,
+    reentrancy: FxHashSet<ReentrancyFact>,
+    reached:    Vec<bool>,
+    unresolved: usize,
+    complete:   bool,
+}
+
+impl<'a> Interp<'a> {
+    fn consume(&mut self, v: V) {
+        if let V::Call(id) = v {
+            self.calls[id as usize].used = true;
+        }
+    }
+
+    fn escape(&mut self, st: &State) {
+        for v in &st.stack {
+            if let V::Call(id) = v {
+                self.calls[*id as usize].escaped = true;
+            }
+        }
+    }
+
+    fn resolve(&self, target: V) -> Option<usize> {
+        match target {
+            V::Const(t) if self.jumpdests.contains(&(t as usize)) =>
+                self.index_of.get(&(t as usize)).copied(),
+            _ => None,
+        }
+    }
+
+    fn run(&mut self) {
+        let mut seen: FxHashMap<usize, FxHashSet<u64>> = FxHashMap::default();
+        let mut work: Vec<State> = vec![State {
+            pc: 0, stack: Vec::new(), after_call: None, pre_slots: Vec::new(),
+        }];
+        let mut steps = 0usize;
+
+        'paths: while let Some(mut st) = work.pop() {
+            // Admit the state at its entry point, or drop it as already seen.
+            let at = seen.entry(st.pc).or_default();
+            if !at.insert(st.fingerprint()) {
+                continue;
+            }
+            if at.len() > MAX_STATES_PER_PC {
+                self.complete = false;
+                self.escape(&st);
+                continue;
+            }
+
+            loop {
+                if st.pc >= self.dis.instructions.len() {
+                    continue 'paths;                 // ran off the end: STOP
+                }
+                steps += 1;
+                if steps > MAX_STEPS || st.stack.len() > MAX_STACK {
+                    self.complete = false;
+                    self.escape(&st);
+                    continue 'paths;
+                }
+
+                let ins = &self.dis.instructions[st.pc];
+                let op  = ins.opcode;
+                self.reached[st.pc] = true;
+
+                match op {
+                    // ── stack movement: never a "use" ───────────────────
+                    0x5f => st.stack.push(V::Const(0)),
+                    0x60..=0x7f => st.stack.push(match (ins.truncated, ins.imm_u256) {
+                        (false, Some(n)) => V::Const(n),
+                        _                => V::Unknown,
+                    }),
+                    0x80..=0x8f => {
+                        let n = (op - 0x7f) as usize;
+                        let v = if st.stack.len() >= n {
+                            st.stack[st.stack.len() - n]
+                        } else {
+                            V::Unknown
+                        };
+                        st.stack.push(v);
+                    }
+                    0x90..=0x9f => {
+                        let n = (op - 0x8f) as usize;
+                        while st.stack.len() < n + 1 {
+                            st.stack.insert(0, V::Unknown);
+                        }
+                        let top = st.stack.len() - 1;
+                        st.stack.swap(top, top - n);
+                    }
+                    0x50 => { st.pop(); }
+
+                    // ── sources ─────────────────────────────────────────
+                    0x5a => st.stack.push(V::Gas),
+                    0x35 => {
+                        let off = st.pop();
+                        self.consume(off);
+                        st.stack.push(V::Calldata);
+                    }
+
+                    // ── comparisons: result is 0 or 1 ───────────────────
+                    0x10..=0x15 => {
+                        let k = lookup(op).stack_in as usize;
+                        for _ in 0..k {
+                            let v = st.pop();
+                            self.consume(v);
+                        }
+                        st.stack.push(V::Le(1));
+                    }
+
+                    // ── MUL / AND keep an upper bound when they can ─────
+                    0x02 | 0x16 => {
+                        let a = st.pop();
+                        let b = st.pop();
+                        self.consume(a);
+                        self.consume(b);
+                        let out = if a == V::Calldata || b == V::Calldata {
+                            V::Calldata
+                        } else if op == 0x02 {
+                            match (a.upper_bound(), b.upper_bound()) {
+                                (Some(x), Some(y)) => V::Le(x.saturating_mul(y)),
+                                _ => V::Unknown,
+                            }
+                        } else {
+                            match (a.upper_bound(), b.upper_bound()) {
+                                (Some(x), Some(y)) => V::Le(x.min(y)),
+                                (Some(x), None) | (None, Some(x)) => V::Le(x),
+                                _ => V::Unknown,
+                            }
+                        };
+                        st.stack.push(out);
+                    }
+
+                    // ── storage writes ──────────────────────────────────
+                    0x55 => {
+                        let key = st.pop();
+                        let val = st.pop();
+                        self.consume(key);
+                        self.consume(val);
+                        match st.after_call {
+                            None => {
+                                if let V::Const(k) = key {
+                                    if !st.pre_slots.contains(&k) && st.pre_slots.len() < MAX_PRE_SLOTS {
+                                        st.pre_slots.push(k);
+                                        st.pre_slots.sort_unstable();
+                                    }
+                                }
+                            }
+                            Some(cid) => {
+                                // Writing back a constant slot already written
+                                // before the call on this path is a reentrancy
+                                // guard being released, not a CEI violation.
+                                let guard_restore = matches!(key, V::Const(k) if st.pre_slots.contains(&k));
+                                if !guard_restore {
+                                    self.reentrancy.insert(ReentrancyFact {
+                                        call_offset:   self.calls[cid as usize].offset,
+                                        sstore_offset: ins.offset,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // ── external calls ──────────────────────────────────
+                    _ if is_external_call(op) => {
+                        let id = self.call_id[&st.pc];
+                        let argc = lookup(op).stack_in as usize;
+                        let gas = st.pop();
+                        let to  = st.pop();
+                        self.consume(gas);
+                        self.consume(to);
+                        for _ in 2..argc {
+                            let v = st.pop();
+                            self.consume(v);
+                        }
+
+                        let fact = &mut self.calls[id as usize];
+                        if !fact.reached {
+                            fact.reached = true;
+                            fact.stipend_only = true;
+                        }
+                        let stipend = gas.upper_bound().is_some_and(|g| g <= STIPEND);
+                        if !stipend {
+                            fact.stipend_only = false;
+                        }
+                        if to == V::Calldata {
+                            fact.target_from_calldata = true;
+                        }
+
+                        // CALL and CALLCODE hand control to foreign code that
+                        // can call back in. STATICCALL cannot write state, and
+                        // DELEGATECALL's risk is reported on its own.
+                        if matches!(op, 0xf1 | 0xf2) && !stipend {
+                            st.after_call = Some(id);
+                        }
+                        st.stack.push(V::Call(id));
+                    }
+
+                    // ── control flow ────────────────────────────────────
+                    0x56 => {
+                        let target = st.pop();
+                        match self.resolve(target) {
+                            Some(next) => {
+                                st.pc = next;
+                                work.push(st);
+                            }
+                            None => {
+                                self.unresolved += 1;
+                                self.escape(&st);
+                            }
+                        }
+                        continue 'paths;
+                    }
+                    0x57 => {
+                        let target = st.pop();
+                        let cond = st.pop();
+                        self.consume(cond);
+
+                        let take   = !matches!(cond, V::Const(0));
+                        let fall   = !matches!(cond, V::Const(c) if c != 0);
+
+                        if take {
+                            match self.resolve(target) {
+                                Some(next) => {
+                                    let mut branch = st.clone();
+                                    branch.pc = next;
+                                    work.push(branch);
+                                }
+                                None => {
+                                    self.unresolved += 1;
+                                    self.escape(&st);
+                                }
+                            }
+                        }
+                        if !fall {
+                            continue 'paths;
+                        }
+                        st.pc += 1;
+                        work.push(st);
+                        continue 'paths;
+                    }
+
+                    // ── terminators ─────────────────────────────────────
+                    _ if is_terminator(op) => {
+                        let k = lookup(op).stack_in.max(0) as usize;
+                        for _ in 0..k {
+                            let v = st.pop();
+                            self.consume(v);
+                        }
+                        continue 'paths;
+                    }
+
+                    // ── everything else: generic effect ─────────────────
+                    _ => {
+                        let o = lookup(op);
+                        let mut tainted = false;
+                        for _ in 0..o.stack_in.max(0) {
+                            let v = st.pop();
+                            if v == V::Calldata {
+                                tainted = true;
+                            }
+                            self.consume(v);
+                        }
+                        let out = if tainted { V::Calldata } else { V::Unknown };
+                        for _ in 0..o.stack_out.max(0) {
+                            st.stack.push(out);
+                        }
+                    }
+                }
+
+                st.pc += 1;
+
+                // Falling into a JUMPDEST is a join point: re-admit the state
+                // so loops converge instead of unrolling.
+                if st.pc < self.dis.instructions.len() && self.dis.instructions[st.pc].opcode == 0x5b {
+                    work.push(st);
+                    continue 'paths;
+                }
+            }
+        }
+    }
+}
+
+/// Run liveness and abstract interpretation over a disassembly.
+pub fn analyze(dis: &Disassembly) -> Facts {
+    let code = reconstruct(dis);
+    let n_ins = dis.instructions.len();
+
+    let mut index_of = FxHashMap::default();
+    let mut call_id = FxHashMap::default();
+    let mut calls = Vec::new();
+    for (i, ins) in dis.instructions.iter().enumerate() {
+        index_of.insert(ins.offset, i);
+        if is_external_call(ins.opcode) && calls.len() < u16::MAX as usize {
+            call_id.insert(i, calls.len() as u16);
+            calls.push(CallFact {
+                offset: ins.offset, opcode: ins.opcode, reached: false, used: false,
+                escaped: false, stipend_only: false, target_from_calldata: false,
+            });
+        }
+    }
+
+    let mut it = Interp {
+        dis,
+        index_of,
+        jumpdests: dis.jumpdests.iter().copied().collect(),
+        call_id,
+        calls,
+        reentrancy: FxHashSet::default(),
+        reached: vec![false; n_ins],
+        unresolved: 0,
+        complete: true,
+    };
+    if n_ins > 0 {
+        it.run();
+    }
+
+    // Exclude a metadata tail only if real control flow never enters it. A
+    // contract could plant a JUMPDEST in fake "metadata" and jump there to
+    // hide code from a scanner that blindly drops the tail.
+    let mut metadata_start = find_metadata(&code);
+    if let Some(m) = metadata_start {
+        let entered = dis.instructions.iter().zip(&it.reached)
+            .any(|(ins, r)| *r && ins.offset >= m);
+        let targeted = dis.instructions.windows(2).any(|w| {
+            matches!(w[1].opcode, 0x56 | 0x57)
+                && w[0].imm_u256.is_some_and(|t| t as usize >= m && (t as usize) < code.len())
+        });
+        if entered || targeted {
+            metadata_start = None;
+        }
+    }
+
+    let mut reentrancy: Vec<ReentrancyFact> = it.reentrancy.into_iter().collect();
+    reentrancy.sort_by_key(|r| (r.sstore_offset, r.call_offset));
+
+    Facts {
+        live: linear_live(dis, metadata_start),
+        metadata_start,
+        calls: it.calls,
+        reentrancy,
+        unresolved_jumps: it.unresolved,
+        complete: it.complete,
+    }
+}

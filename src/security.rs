@@ -1,5 +1,6 @@
 // src/security.rs — Bytecode-level security pattern detector
 
+use crate::dataflow;
 use crate::disasm::Disassembly;
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,14 @@ pub struct SecurityReport {
     pub sload_count:       usize,
     pub call_count:        usize,
     pub risk_score:        u32,    // 0-100
+    /// Byte offset where a compiler metadata tail starts, when one was found
+    /// and excluded from analysis.
+    pub metadata_start:    Option<usize>,
+    /// False when the dataflow pass hit a state cap or its step budget, so
+    /// path-based findings (reentrancy, unchecked returns) may be incomplete.
+    pub dataflow_complete: bool,
+    /// Jumps whose target could not be resolved to a JUMPDEST.
+    pub unresolved_jumps:  usize,
 }
 
 fn finding(sev: Severity, title: &str, desc: &str, offset: Option<usize>, pattern: &str) -> Finding {
@@ -59,6 +68,7 @@ fn finding(sev: Severity, title: &str, desc: &str, offset: Option<usize>, patter
 
 pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
     let instrs = &disasm.instructions;
+    let facts  = dataflow::analyze(disasm);
     let mut findings: Vec<Finding> = Vec::new();
 
     let mut has_selfdestruct  = false;
@@ -72,6 +82,13 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
     let n = instrs.len();
 
     for (i, ins) in instrs.iter().enumerate() {
+        // Bytes that cannot execute are data — compiler metadata, or anything
+        // stranded after a terminator with no JUMPDEST to enter it. Scanning
+        // them is how an IPFS hash byte got reported as CREATE2.
+        if !facts.live[i] {
+            continue;
+        }
+
         match ins.opcode {
             // ── SELFDESTRUCT ─────────────────────────────────────────────
             0xff => {
@@ -96,9 +113,14 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
             // ── DELEGATECALL ─────────────────────────────────────────────
             0xf4 => {
                 has_delegatecall = true;
-                // Check if address is from storage (proxy pattern) or from calldata (dangerous)
-                let addr_from_calldata = instrs[..i].iter().rev().take(10)
-                    .any(|x| x.opcode == 0x35 || x.opcode == 0x36);
+                // Prefer the dataflow answer: does the target derive from
+                // calldata on any path that reaches this call? Fall back to
+                // the look-back window only when the interpreter never got here.
+                let addr_from_calldata = match facts.call(ins.offset) {
+                    Some(c) if c.reached => c.target_from_calldata,
+                    _ => instrs[..i].iter().rev().take(10)
+                        .any(|x| x.opcode == 0x35 || x.opcode == 0x36),
+                };
                 let sev = if addr_from_calldata { Severity::Critical } else { Severity::High };
                 findings.push(finding(
                     sev,
@@ -128,44 +150,15 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
             // ── STATICCALL ───────────────────────────────────────────────
             0xfa => { has_staticcall = true; }
 
-            // ── SSTORE ───────────────────────────────────────────────────
-            0x55 => {
-                sstore_count += 1;
-                // Check for reentrancy: SSTORE after CALL without CEI pattern
-                // Look backwards for a CALL (0xf1) before a SSTORE without
-                // intervening SSTORE (Checks-Effects pattern respected if
-                // effect (SSTORE) comes before the CALL)
-                let call_before_sstore = instrs[..i].iter().rev().take(50)
-                    .any(|x| x.opcode == 0xf1 || x.opcode == 0xf4);
-                let sstore_before_call = instrs[..i].iter().rev().take(50)
-                    .any(|x| x.opcode == 0x55);
-                if call_before_sstore && !sstore_before_call {
-                    findings.push(finding(
-                        Severity::High,
-                        "Potential reentrancy: SSTORE after CALL",
-                        "State update (SSTORE) follows external CALL without prior SSTORE — violates CEI pattern",
-                        Some(ins.offset),
-                        "SSTORE_AFTER_CALL",
-                    ));
-                }
-            }
-
-            // ── SLOAD ────────────────────────────────────────────────────
+            // ── SSTORE / SLOAD ───────────────────────────────────────────
+            // Reentrancy is decided by the dataflow pass below, on paths,
+            // not by proximity in the file.
+            0x55 => { sstore_count += 1; }
             0x54 => { sload_count += 1; }
 
             // ── CALL ─────────────────────────────────────────────────────
             0xf1 => {
                 call_count += 1;
-                // Return value unchecked: look for POP right after CALL
-                if i + 1 < n && instrs[i + 1].opcode == 0x50 {
-                    findings.push(finding(
-                        Severity::Medium,
-                        "Unchecked CALL return value",
-                        "Return value of CALL immediately POP'd — failed calls silently ignored",
-                        Some(ins.offset),
-                        "UNCHECKED_CALL",
-                    ));
-                }
                 // ETH transfer: check if callvalue is non-zero
                 let sends_eth = instrs[..i].iter().rev().take(10)
                     .any(|x| x.opcode == 0x34 || x.imm_u256.map(|v| v > 0).unwrap_or(false));
@@ -237,6 +230,92 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
         }
     }
 
+    // ── Reentrancy: a state write after an external call, on one path ─────
+    //
+    // The dataflow pass already discards writes that merely release a
+    // reentrancy guard (a constant slot written before the call and again
+    // after it), and calls limited to the 2300-gas stipend, which cannot
+    // re-enter far enough to write storage.
+    let mut by_sstore: Vec<(usize, Vec<usize>)> = Vec::new();
+    for r in &facts.reentrancy {
+        match by_sstore.iter_mut().find(|(s, _)| *s == r.sstore_offset) {
+            Some((_, calls)) => calls.push(r.call_offset),
+            None => by_sstore.push((r.sstore_offset, vec![r.call_offset])),
+        }
+    }
+    for (sstore, calls) in by_sstore {
+        let list = calls.iter().map(|c| format!("0x{c:04x}")).collect::<Vec<_>>().join(", ");
+        findings.push(finding(
+            Severity::High,
+            "Potential reentrancy: SSTORE after CALL",
+            &format!(
+                "Storage write at 0x{sstore:04x} executes after the external call at {list} on the same \
+                 path, with enough gas forwarded to re-enter — state is updated after control has left \
+                 the contract (violates checks-effects-interactions)"
+            ),
+            Some(sstore),
+            "SSTORE_AFTER_CALL",
+        ));
+    }
+
+    // ── Unchecked return value ───────────────────────────────────────────
+    //
+    // Flagged only when the interpreter reached the call and, on every path,
+    // its success flag was discarded without ever feeding a branch, a
+    // comparison, a store or a return. A flag that was still live when a
+    // path was lost is not flagged: its fate is unknown.
+    for c in &facts.calls {
+        let live = instrs.iter().position(|x| x.offset == c.offset)
+            .is_some_and(|i| facts.live[i]);
+        if live && c.reached && !c.used && !c.escaped {
+            let mnemonic = crate::opcodes::lookup(c.opcode).mnemonic;
+            findings.push(finding(
+                Severity::Medium,
+                "Unchecked CALL return value",
+                &format!(
+                    "Success flag of {mnemonic} at 0x{:04x} is discarded on every path — a failed call \
+                     is silently ignored",
+                    c.offset
+                ),
+                Some(c.offset),
+                "UNCHECKED_CALL",
+            ));
+        }
+    }
+
+    // ── Coverage honesty ─────────────────────────────────────────────────
+    //
+    // Path-based findings can only be as complete as the paths explored. Say
+    // so, rather than let an absence of findings read as a clean result.
+    let unreached: Vec<usize> = facts.calls.iter()
+        .filter(|c| !c.reached)
+        .filter(|c| instrs.iter().position(|x| x.offset == c.offset).is_some_and(|i| facts.live[i]))
+        .map(|c| c.offset)
+        .collect();
+    if !unreached.is_empty() || !facts.complete {
+        let mut why = Vec::new();
+        if !unreached.is_empty() {
+            why.push(format!("{} external call(s) never reached by path exploration", unreached.len()));
+        }
+        if !facts.complete {
+            why.push("exploration stopped at its state or step budget".to_string());
+        }
+        if facts.unresolved_jumps > 0 {
+            why.push(format!("{} jump(s) with unresolvable targets", facts.unresolved_jumps));
+        }
+        findings.push(finding(
+            Severity::Info,
+            "Dataflow coverage incomplete",
+            &format!(
+                "{} — reentrancy and unchecked-return checks may have missed code; treat their absence \
+                 as unknown, not clean",
+                why.join("; ")
+            ),
+            unreached.first().copied(),
+            "DATAFLOW_INCOMPLETE",
+        ));
+    }
+
     // ── Global checks ──────────────────────────────────────────────────────
     if sstore_count == 0 && call_count > 0 {
         findings.push(finding(
@@ -281,5 +360,8 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
         sload_count,
         call_count,
         risk_score,
+        metadata_start:    facts.metadata_start,
+        dataflow_complete: facts.complete,
+        unresolved_jumps:  facts.unresolved_jumps,
     }
 }
