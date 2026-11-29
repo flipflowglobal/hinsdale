@@ -62,9 +62,12 @@ fn main() {
         return;
     }
 
-    if let Some(pos) = args.iter().position(|a| a == "--to-asm") {
+    if args.iter().any(|a| a == "--to-asm") {
         let annotate = args.iter().any(|a| a == "--annotate");
-        let src_arg  = args.get(pos + 1).filter(|a| !a.starts_with('-'));
+        // The hex is the positional argument wherever it sits, so both
+        // `--to-asm --annotate <hex>` and `--to-asm <hex> --annotate` work.
+        // Only when there is none is stdin read.
+        let src_arg  = args.iter().skip(1).find(|a| !a.starts_with('-'));
         let hex_text = match src_arg {
             Some(h) => h.clone(),
             None => {
@@ -319,7 +322,9 @@ fn run_assembler(path: &str, deploy: bool, show_labels: bool) {
         pairs.sort_by_key(|(_, off)| **off);
         eprintln!("── LABELS ───────────────────────────────────────────────────────");
         for (name, off) in pairs {
-            let is_dest = assembled.bytecode.get(*off) == Some(&0x5b);
+            // A real JUMPDEST opcode, not merely a 0x5b byte (which may be
+            // PUSH data or .byte content at this offset).
+            let is_dest = assembled.jumpdests.contains(off);
             eprintln!("  {:#06x}  {name}{}", off, if is_dest { "" } else { "   (not a JUMPDEST)" });
         }
     }

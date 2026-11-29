@@ -368,3 +368,94 @@ fn end_to_end_hand_written_program() {
     let init = wrap_deployer(&a.bytecode).unwrap();
     assert_eq!(&init[13..], &a.bytecode[..]);
 }
+
+// ── Regressions from code review ──────────────────────────────────────────
+
+#[test]
+fn decimal_operands_span_a_full_word() {
+    // 2^128: one past the old u128 limit.
+    let a = asm("PUSH 340282366920938463463374607431768211456");
+    assert_eq!(a[0], 0x70, "2^128 needs PUSH17");
+    assert_eq!(a.len(), 18);
+    assert_eq!(a[1], 0x01);
+    assert!(a[2..].iter().all(|b| *b == 0));
+
+    // 2^256 - 1: the largest word.
+    let max = asm("PUSH 115792089237316195423570985008687907853269984665640564039457584007913129639935");
+    assert_eq!(max[0], 0x7f);
+    assert!(max[1..].iter().all(|b| *b == 0xff));
+
+    // 2^256: one too many.
+    assert!(errors_of("PUSH 115792089237316195423570985008687907853269984665640564039457584007913129639936")[0]
+        .contains("exceeds 256 bits"));
+}
+
+#[test]
+fn decimal_and_hex_agree() {
+    assert_eq!(asm("PUSH 4660"), asm("PUSH 0x1234"));
+    assert_eq!(asm("PUSH 0"), vec![0x60, 0x00]);
+}
+
+/// `PUSH2` then `STOP` used to assemble as `61 00`: the STOP became the
+/// PUSH's immediate and vanished from the program.
+#[test]
+fn operandless_push_is_rejected_not_fused_with_the_next_line() {
+    let errs = errors_of("PUSH2\nSTOP");
+    assert!(errs[0].contains("requires a 2-byte operand"), "got {errs:?}");
+}
+
+/// Giving a label to RJUMP used to emit a PUSH2 in its place — a different
+/// instruction, silently. In legacy bytecode RJUMP has no immediate at all,
+/// so any operand is refused.
+#[test]
+fn rjump_takes_no_operand_in_legacy_code() {
+    let errs = errors_of("here:\nRJUMP here");
+    assert!(errs[0].contains("takes no operand"), "got {errs:?}");
+    assert!(errors_of("RJUMP 0x0003")[0].contains("takes no operand"));
+}
+
+/// The assembler must decode immediates exactly as the disassembler does,
+/// or it is the inverse of some other disassembler. Check every opcode.
+#[test]
+fn immediate_widths_match_the_disassembler() {
+    for b in 0u8..=0xff {
+        let op = lookup(b);
+        if op.category == OpcodeCategory::Invalid {
+            continue;
+        }
+        let dis = disassemble(&[b]);
+        let decoded_imm = dis.instructions[0].imm.as_ref().map(|h| h.len() / 2).unwrap_or(0);
+        // A lone opcode byte: the disassembler can only ever see 0 immediate
+        // bytes, and must flag truncation exactly when the opcode wants some.
+        assert_eq!(dis.instructions[0].truncated, push_size(b) > 0, "{}", op.mnemonic);
+        assert_eq!(decoded_imm, 0);
+        if push_size(b) == 0 {
+            // Nullary mnemonics assemble to exactly their own byte.
+            assert_eq!(assemble_unchecked(op.mnemonic).unwrap().bytecode, vec![b], "{}", op.mnemonic);
+        }
+    }
+}
+
+#[test]
+fn push0_jump_target_is_validated() {
+    assert!(errors_of("PUSH0\nJUMP")[0].contains("not a JUMPDEST"));
+    assert!(assemble("JUMPDEST\nPUSH0\nJUMP").is_ok(), "offset 0 IS a JUMPDEST here");
+}
+
+/// A 0x5b byte inside PUSH data is not a JUMPDEST.
+#[test]
+fn jumpdests_come_from_instruction_boundaries() {
+    let a = assemble("PUSH1 0x5b\nSTOP").unwrap();
+    assert!(a.jumpdests.is_empty(), "got {:?}", a.jumpdests);
+
+    let a = assemble("PUSH2 0x5b5b\nJUMPDEST\nSTOP").unwrap();
+    assert_eq!(a.jumpdests, vec![3]);
+}
+
+#[test]
+fn deployer_rejects_eip3541_prefix() {
+    let e = wrap_deployer(&[0xef, 0x00]).unwrap_err();
+    assert!(e.message.contains("EIP-3541"), "got: {}", e.message);
+    // Anything else starting the code is fine.
+    assert!(wrap_deployer(&[0xfe, 0xef]).is_ok());
+}

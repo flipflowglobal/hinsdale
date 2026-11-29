@@ -26,7 +26,7 @@
 // constant targets, is enforced — see `validate_jumpdests`.
 
 use crate::disasm::Disassembly;
-use crate::opcodes::{from_mnemonic, immediate_bytes, is_push, lookup, push_size, OpcodeCategory};
+use crate::opcodes::{from_mnemonic, is_push, lookup, push_size, OpcodeCategory};
 use serde::{Deserialize, Serialize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -142,9 +142,8 @@ fn parse_operand(tok: &str, line: usize) -> Result<Operand, AsmError> {
     }
 
     if t.chars().all(|c| c.is_ascii_digit()) {
-        let v: u128 = t.parse()
-            .map_err(|_| err(line, format!("decimal operand `{t}` does not fit in 128 bits")))?;
-        let be = v.to_be_bytes();
+        let be = decimal_to_word(t)
+            .ok_or_else(|| err(line, format!("decimal operand `{t}` exceeds 256 bits")))?;
         let first = be.iter().position(|b| *b != 0).unwrap_or(be.len() - 1);
         return Ok(Operand::Number(be[first..].to_vec()));
     }
@@ -154,6 +153,25 @@ fn parse_operand(tok: &str, line: usize) -> Result<Operand, AsmError> {
     }
 
     Err(err(line, format!("operand `{t}` is neither a number nor a valid label name")))
+}
+
+/// Parse a decimal string into a big-endian 256-bit word, or None if it
+/// overflows. PUSH32 takes a full word, so decimal operands must too.
+fn decimal_to_word(digits: &str) -> Option<[u8; 32]> {
+    let mut word = [0u8; 32];
+    for d in digits.bytes() {
+        // word = word * 10 + d, carried byte by byte from the low end.
+        let mut carry = (d - b'0') as u32;
+        for byte in word.iter_mut().rev() {
+            let v = *byte as u32 * 10 + carry;
+            *byte = (v & 0xff) as u8;
+            carry = v >> 8;
+        }
+        if carry != 0 {
+            return None;
+        }
+    }
+    Some(word)
 }
 
 fn is_label_name(s: &str) -> bool {
@@ -264,7 +282,14 @@ fn parse(src: &str) -> Result<Vec<Item>, Vec<AsmError>> {
             continue;
         };
 
-        let imm = immediate_bytes(code);
+        // Immediates follow the same rule as the disassembler and the EVM's
+        // own JUMPDEST analysis for legacy code: only PUSH1..PUSH32 have one.
+        // The opcode table also records EOF immediates (RJUMP, RJUMPI,
+        // RJUMPV), but those exist only inside EOF containers; in legacy
+        // bytecode 0xe0..0xe2 are single-byte invalid opcodes. Using the EOF
+        // widths here made the assembler the inverse of a different
+        // disassembler, and let a label on RJUMP turn into a PUSH.
+        let imm = push_size(code) as usize;
 
         if imm == 0 {
             if let Some(t) = operand_tok {
@@ -277,9 +302,13 @@ fn parse(src: &str) -> Result<Vec<Item>, Vec<AsmError>> {
 
         // PUSH1..PUSH32 with an explicit width.
         let Some(t) = operand_tok else {
-            // A PUSH with no operand is a truncated instruction at end of code.
-            // Emit the bare opcode so such input round-trips byte for byte.
-            items.push(Item::Bytes(vec![code]));
+            // Emitting the bare opcode here would turn whatever follows into
+            // its immediate: `PUSH2` then `STOP` would assemble as one PUSH2
+            // and the STOP would vanish. A truncated PUSH at end of code is
+            // written as `.byte`, which is what to_asm_source emits for it.
+            errors.push(err(line, format!(
+                "`{head}` requires a {imm}-byte operand (write a PUSH truncated by end of code as `.byte`)"
+            )));
             continue;
         };
 
@@ -398,11 +427,15 @@ pub fn validate_jumpdests(bytecode: &[u8]) -> Vec<AsmError> {
             continue;
         }
         let Some(prev) = i.checked_sub(1).and_then(|p| dis.instructions.get(p)) else { continue };
-        if !is_push(prev.opcode) {
+        // PUSH0 is a constant zero; is_push only covers PUSH1..PUSH32.
+        let target = if prev.opcode == 0x5f {
+            0usize
+        } else if is_push(prev.opcode) && !prev.truncated {
+            let Some(t) = prev.imm_u256 else { continue };    // >8 bytes: not a real offset
+            t as usize
+        } else {
             continue;
-        }
-        let Some(target) = prev.imm_u256 else { continue };   // >8 bytes: not a real offset
-        let target = target as usize;
+        };
 
         if !dests.contains(&target) {
             let what = if target >= bytecode.len() {
@@ -419,6 +452,12 @@ pub fn validate_jumpdests(bytecode: &[u8]) -> Vec<AsmError> {
     errors
 }
 
+/// Valid jump destinations: 0x5b *opcodes*, found by the same linear sweep
+/// the EVM uses. A 0x5b byte inside a PUSH immediate is data, not a JUMPDEST.
+fn jumpdests_of(bytecode: &[u8]) -> Vec<usize> {
+    crate::disasm::disassemble(bytecode).jumpdests
+}
+
 // ── Public entry points ───────────────────────────────────────────────────
 
 /// Assemble source into runtime bytecode. Jump targets are validated.
@@ -432,10 +471,7 @@ pub fn assemble(src: &str) -> Result<Assembled, Vec<AsmError>> {
         return Err(jump_errors);
     }
 
-    let jumpdests = bytecode.iter().enumerate()
-        .filter(|(_, b)| **b == 0x5b)
-        .map(|(i, _)| i)
-        .collect::<Vec<_>>();
+    let jumpdests = jumpdests_of(&bytecode);
 
     Ok(Assembled { bytecode, labels, jumpdests, passes })
 }
@@ -450,10 +486,7 @@ pub fn assemble_unchecked(src: &str) -> Result<Assembled, Vec<AsmError>> {
     let mut items = parse(src)?;
     let (labels, passes) = layout(&mut items)?;
     let bytecode = emit(&items, &labels);
-    let jumpdests = bytecode.iter().enumerate()
-        .filter(|(_, b)| **b == 0x5b)
-        .map(|(i, _)| i)
-        .collect::<Vec<_>>();
+    let jumpdests = jumpdests_of(&bytecode);
     Ok(Assembled { bytecode, labels, jumpdests, passes })
 }
 
@@ -471,6 +504,11 @@ pub fn assemble_unchecked(src: &str) -> Result<Assembled, Vec<AsmError>> {
 pub fn wrap_deployer(runtime: &[u8]) -> Result<Vec<u8>, AsmError> {
     if runtime.is_empty() {
         return Err(err(0, "cannot deploy empty runtime code"));
+    }
+    if runtime[0] == 0xef {
+        return Err(err(0,
+            "runtime code starts with 0xEF; since London, EIP-3541 rejects contract \
+             creation for such code, so deployment would fail"));
     }
     if runtime.len() > MAX_RUNTIME_SIZE {
         return Err(err(0, format!(

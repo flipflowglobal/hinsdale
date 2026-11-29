@@ -264,8 +264,3 @@ pub fn from_mnemonic(name: &str) -> Option<u8> {
         op.category != OpcodeCategory::Invalid && op.mnemonic.eq_ignore_ascii_case(name)
     })
 }
-
-/// Number of immediate bytes that follow `byte` in the instruction stream.
-pub fn immediate_bytes(byte: u8) -> usize {
-    lookup(byte).imm_bytes as usize
-}

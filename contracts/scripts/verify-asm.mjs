@@ -71,10 +71,17 @@ check("deployed runtime matches the assembler's output",
       onChain.toLowerCase() === runtime.toLowerCase(),
       `${(onChain.length - 2) / 2} bytes`);
 
-// Behavioural checks specific to the EIP-1167 example: the implementation
+// Behavioural checks for an EIP-1167 minimal proxy: the implementation
 // address is baked into the runtime, so plant code at it and call through.
-const IMPL = "0x" + runtime.slice(2).slice(20, 60);
-if (/^0x[0-9a-f]{40}$/i.test(IMPL) && BigInt(IMPL) !== 0n) {
+// Only for that exact shape — any other contract would have arbitrary bytes
+// at offsets 10..30 misread as an address, and valid code would "fail".
+const EIP1167 = /^0x363d3d373d3d3d363d73([0-9a-f]{40})5af43d82803e903d91602b57fd5bf3$/i;
+const proxyMatch = runtime.match(EIP1167);
+if (!proxyMatch) {
+  console.log("  (not an EIP-1167 minimal proxy — proxy behaviour checks skipped)");
+}
+const IMPL = proxyMatch ? "0x" + proxyMatch[1] : null;
+if (IMPL && BigInt(IMPL) !== 0n) {
   await sm.putAccount(addr(IMPL), new Account(0n, 0n));
 
   // PUSH1 0x2a PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN  → returns 42

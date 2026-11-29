@@ -251,7 +251,14 @@ JUMPI                       no operand
 .byte 0xfe                  raw bytes of any length
 ```
 
-Operands take `0x` hex, bare decimal, or a label name.
+Operands take `0x` hex, decimal up to a full 256-bit word, or a label name.
+
+Only `PUSH1`–`PUSH32` take an operand, and a `PUSHn` without one is an error
+rather than silently swallowing the next instruction as its immediate. This is
+the legacy-EVM rule the disassembler and the EVM's own JUMPDEST analysis use:
+`RJUMP`/`RJUMPI`/`RJUMPV` carry immediates only inside EOF containers, and in
+legacy bytecode they are single-byte invalid opcodes. A PUSH cut short by the
+end of the code is written as `.byte`, which is how `--to-asm` emits it.
 
 ### What it guarantees
 
@@ -266,6 +273,9 @@ Operands take `0x` hex, bare decimal, or a label name.
   `JUMP at offset 0x0002 targets 0x0003, which is not a JUMPDEST — it is byte
   0x00 (STOP)`. Computed targets are not checked, because they are not
   statically known — a floor on soundness, not a completeness claim.
+- **Deployable output.** `--deploy` refuses runtime over the EIP-170 size
+  limit and runtime starting with `0xEF` (rejected at creation by EIP-3541),
+  instead of emitting init code that would revert.
 - **Every input byte round-trips.** Invalid opcodes, trailing CBOR metadata and
   a PUSH whose immediate is cut off by the end of the code all come back out
   as `.byte`.
@@ -324,7 +334,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (62)
+cargo test                          # Rust: assembler, detectors, selectors (70)
 python3 python/test_hinsdale.py     # Python wrapper (8)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM
