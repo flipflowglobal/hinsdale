@@ -6,7 +6,10 @@
 //   EQ selector_constant → JUMPI  (repeated per function)
 //
 // We scan for PUSH4 values that appear in (EQ → JUMPI) sequences
-// and look up the selector in the embedded 4byte.directory database.
+// and look up the selector in BUILTIN_SELECTORS: a small hand-curated table
+// of common ERC / DeFi signatures — not a 4byte.directory mirror. Every entry
+// is checked against keccak256 of its signature by tests/selectors.rs, so a
+// mislabelled selector fails the build instead of misnaming functions.
 
 use crate::disasm::Disassembly;
 use rustc_hash::FxHashMap;
@@ -31,67 +34,75 @@ pub struct SignatureReport {
     pub fallback_offset: Option<usize>,
 }
 
-// ── Built-in 4-byte selector lookup table (common DeFi / ERC patterns) ────
+// ── Built-in 4-byte selector table (common ERC / DeFi signatures) ─────────
+//
+// Data rather than a `match`, so tests/selectors.rs can recompute every
+// selector from its signature. Eight entries of the original hand-written
+// match were wrong — labels shifted onto neighbouring selectors, plus a
+// placeholder — and each one made the analyzer confidently misname a function.
+pub const BUILTIN_SELECTORS: &[(u32, &str)] = &[
+    // ── Built-in 4-byte selector lookup table (common DeFi / ERC patterns) ────
+    (0x06fdde03, "name()"),
+    (0x095ea7b3, "approve(address,uint256)"),
+    (0x18160ddd, "totalSupply()"),
+    (0x23b872dd, "transferFrom(address,address,uint256)"),
+    (0x313ce567, "decimals()"),
+    (0x39509351, "increaseAllowance(address,uint256)"),
+    (0x40c10f19, "mint(address,uint256)"),
+    (0x42966c68, "burn(uint256)"),
+    (0x42b0b77c, "flashLoanSimple(address,address,uint256,bytes,uint16)"),
+    (0x4e71d92d, "claim()"),
+    (0x70a08231, "balanceOf(address)"),
+    (0x715018a6, "renounceOwnership()"),
+    (0x79cc6790, "burnFrom(address,uint256)"),
+    (0x8da5cb5b, "owner()"),
+    (0x8456cb59, "pause()"),
+    (0x95d89b41, "symbol()"),
+    (0xa0712d68, "mint(uint256)"),
+    (0xa217fddf, "DEFAULT_ADMIN_ROLE()"),
+    (0xa22cb465, "setApprovalForAll(address,bool)"),
+    (0xa9059cbb, "transfer(address,uint256)"),
+    (0xb88d4fde, "safeTransferFrom(address,address,uint256,bytes)"),
+    (0xc87b56dd, "tokenURI(uint256)"),
+    (0xd0e30db0, "deposit()"),
+    (0xd547741f, "revokeRole(bytes32,address)"),
+    (0xdd62ed3e, "allowance(address,address)"),
+    (0xe63d38ed, "disperseEther(address[],uint256[])"),
+    (0xf2fde38b, "transferOwnership(address)"),
+    (0xf851a440, "admin()"),
+    (0x2e1a7d4d, "withdraw(uint256)"),
+    (0x3ccfd60b, "withdraw()"),
+    (0x4782f779, "withdrawETH(address,uint256)"),
+    (0x205c2878, "withdrawTo(address,uint256)"),
+    (0x839006f2, "rescue(address)"),
+    (0x0b187dd3, "flash(address,uint256)"),
+    (0x1b11d0ff, "executeOperation(address,uint256,uint256,address,bytes)"),
+    (0x2301d775, "profitWallet()"),
+    (0x5c975abb, "paused()"),
+    (0x3f4ba83a, "unpause()"),
+    (0x4f1ef286, "upgradeToAndCall(address,bytes)"),
+    (0x52d1902d, "proxiableUUID()"),
+    (0x3659cfe6, "upgradeTo(address)"),
+    // Aave V3
+    (0xe8eda9df, "deposit(address,uint256,address,uint16)"),     // Aave V2 LendingPool
+    (0x69328dec, "withdraw(address,uint256,address)"),
+    (0x573ade81, "repay(address,uint256,uint256,address)"),
+    (0x617ba037, "supply(address,uint256,address,uint16)"),
+    (0xa415bcad, "borrow(address,uint256,uint256,uint16,address)"),
+    // Uniswap V3 pool (getReserves is a V2 pair)
+    (0x128acb08, "swap(address,bool,int256,uint160,bytes)"),
+    (0x1a686502, "liquidity()"),
+    (0x514ea4bf, "positions(bytes32)"),
+    (0xf30dba93, "ticks(int24)"),
+    (0x3850c7bd, "slot0()"),
+    (0x0902f1ac, "getReserves()"),
+    // ERC-1155
+    (0xf242432a, "safeTransferFrom(address,address,uint256,uint256,bytes)"),
+    (0x2eb2c2d6, "safeBatchTransferFrom(address,address,uint256[],uint256[],bytes)"),
+];
+
 fn builtin_4byte(sel: u32) -> Option<&'static str> {
-    match sel {
-        0x06fdde03 => Some("name()"),
-        0x095ea7b3 => Some("approve(address,uint256)"),
-        0x18160ddd => Some("totalSupply()"),
-        0x23b872dd => Some("transferFrom(address,address,uint256)"),
-        0x313ce567 => Some("decimals()"),
-        0x39509351 => Some("increaseAllowance(address,uint256)"),
-        0x40c10f19 => Some("mint(address,uint256)"),
-        0x42966c68 => Some("burn(uint256)"),
-        0x42b0b77c => Some("flashLoanSimple(address,address,uint256,bytes,uint16)"),
-        0x4e71d92d => Some("claim()"),
-        0x70a08231 => Some("balanceOf(address)"),
-        0x715018a6 => Some("renounceOwnership()"),
-        0x79cc6790 => Some("burnFrom(address,uint256)"),
-        0x8da5cb5b => Some("owner()"),
-        0x8456cb59 => Some("pause()"),
-        0x95d89b41 => Some("symbol()"),
-        0xa0712d68 => Some("mint(uint256)"),
-        0xa217fddf => Some("DEFAULT_ADMIN_ROLE()"),
-        0xa22cb465 => Some("setApprovalForAll(address,bool)"),
-        0xa9059cbb => Some("transfer(address,uint256)"),
-        0xaabbccdd => Some("unknown_aabbccdd()"),
-        0xb88d4fde => Some("safeTransferFrom(address,address,uint256,bytes)"),
-        0xc87b56dd => Some("tokenURI(uint256)"),
-        0xd0e30db0 => Some("deposit()"),
-        0xd547741f => Some("revokeRole(bytes32,address)"),
-        0xdd62ed3e => Some("allowance(address,address)"),
-        0xe63d38ed => Some("withdraw(uint256)"),
-        0xf2fde38b => Some("transferOwnership(address)"),
-        0xf851a440 => Some("admin()"),
-        0x2e1a7d4d => Some("withdraw(uint256)"),
-        0x3ccfd60b => Some("withdraw()"),
-        0x4782f779 => Some("withdrawTo(address,uint256)"),
-        0x839006f2 => Some("flash(address,uint256)"),
-        0x0b187dd3 => Some("flash(address,uint256)"),
-        0x1b11d0ff => Some("executeOperation(address,uint256,uint256,address,bytes)"),
-        0xda2ca9b5 => Some("rescue(address)"),
-        0x2301d775 => Some("profitWallet()"),
-        0x5c975abb => Some("paused()"),
-        0x3f4ba83a => Some("unpause()"),
-        0x4f1ef286 => Some("upgradeToAndCall(address,bytes)"),
-        0x52d1902d => Some("proxiableUUID()"),
-        0x3659cfe6 => Some("upgradeTo(address)"),
-        // Aave V3
-        0xe8eda9df => Some("supply(address,uint256,address,uint16)"),
-        0x69328dec => Some("withdraw(address,uint256,address)"),
-        0x573ade81 => Some("repay(address,uint256,uint256,address)"),
-        0x617ba037 => Some("borrow(address,uint256,uint256,uint16,address)"),
-        // Uniswap V3
-        0x128acb08 => Some("swap(address,bool,int256,uint160,bytes)"),
-        0x1a686502 => Some("liquidity()"),
-        0x514ea4bf => Some("ticks(int24)"),
-        0x3850c7bd => Some("slot0()"),
-        0x0902f1ac => Some("getReserves()"),
-        // ERC-1155
-        0xf242432a => Some("safeTransferFrom(address,address,uint256,uint256,bytes)"),
-        0x2eb2c2d6 => Some("safeBatchTransferFrom(address,address,uint256[],uint256[],bytes)"),
-        _ => None,
-    }
+    BUILTIN_SELECTORS.iter().find(|(s, _)| *s == sel).map(|(_, name)| *name)
 }
 
 /// Recover function selectors from the bytecode dispatcher pattern.
