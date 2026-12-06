@@ -218,6 +218,8 @@ struct State {
     /// this path consumed. Sorted, deduplicated.
     executed:   Vec<u16>,
     used:       Vec<u16>,
+    /// Calldata-derived data has been written to memory on this path.
+    mem_tainted: bool,
 }
 
 impl State {
@@ -229,6 +231,7 @@ impl State {
         self.sloaded.hash(&mut h);
         self.executed.hash(&mut h);
         self.used.hash(&mut h);
+        self.mem_tainted.hash(&mut h);
         h.finish()
     }
 
@@ -236,13 +239,48 @@ impl State {
         self.stack.pop().unwrap_or(V::Unknown)
     }
 
-    /// A value consumed by anything other than POP/DUP/SWAP. If it is a call's
-    /// success flag, that call's result was used on this path.
+    /// A value consumed by a sink — a branch, a store, a hash, a log, a call
+    /// argument, a return. If it carries a call's success flag, that call's
+    /// result was used on this path.
     fn consume(&mut self, v: V) {
         if let V::Call(id) = v {
             insert_sorted(&mut self.used, id);
         }
     }
+
+    /// The first call flag among `args`, if any.
+    fn call_in(&mut self, args: &[V]) -> Option<V> {
+        let mut found = None;
+        for v in args {
+            if let V::Call(_) = v {
+                match found {
+                    None => found = Some(*v),
+                    // Two flags combined into one value: only one tag fits,
+                    // so treat the other as used rather than risk flagging a
+                    // call whose result really was examined.
+                    Some(_) => self.consume(*v),
+                }
+            }
+        }
+        found
+    }
+
+    /// Result of a pure op. A success flag passes through transformations —
+    /// `iszero(ok)` is still the flag, not a check of it. It only counts as
+    /// used when it reaches a sink, so `CALL; ISZERO; POP` is unchecked.
+    fn pure(&mut self, args: &[V], otherwise: V) -> V {
+        self.call_in(args).unwrap_or(otherwise)
+    }
+}
+
+/// Arithmetic, comparison and bitwise ops: no effects, one result.
+fn is_pure(op: u8) -> bool {
+    matches!(op, 0x01..=0x0b | 0x10..=0x1d)
+}
+
+/// Scratch space and the free-memory pointer (offsets below 0x60).
+fn is_low_memory(offset: V) -> bool {
+    matches!(offset, V::Const(o) if o < 0x60)
 }
 
 fn insert_sorted<T: Ord + Copy>(set: &mut Vec<T>, x: T) {
@@ -287,6 +325,7 @@ impl<'a> Interp<'a> {
         let mut work: Vec<State> = vec![State {
             pc: 0, stack: Vec::new(), after_call: None, pre_slots: Vec::new(),
             sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
+            mem_tainted: false,
         }];
         let mut steps = 0usize;
 
@@ -314,6 +353,15 @@ impl<'a> Interp<'a> {
 
                 let ins = &self.dis.instructions[st.pc];
                 let op  = ins.opcode;
+
+                // Exploration starts at offset 0 with an empty stack, so the
+                // abstract stack depth is the real one. Too few items is an
+                // exceptional halt: the instruction never executes, nothing
+                // after it runs, and the halt reverts — so the path neither
+                // reaches further code nor counts as completing.
+                if st.stack.len() < lookup(op).stack_in.max(0) as usize {
+                    continue 'paths;
+                }
                 self.reached[st.pc] = true;
 
                 match op {
@@ -353,20 +401,19 @@ impl<'a> Interp<'a> {
                     // ── comparisons: result is 0 or 1 ───────────────────
                     0x10..=0x15 => {
                         let k = lookup(op).stack_in as usize;
-                        for _ in 0..k {
-                            let v = st.pop();
-                            st.consume(v);
-                        }
-                        st.stack.push(if op == 0x15 { V::ZeroTest } else { V::Le(1) });
+                        let args: Vec<V> = (0..k).map(|_| st.pop()).collect();
+                        let default = if op == 0x15 { V::ZeroTest } else { V::Le(1) };
+                        let out = st.pure(&args, default);
+                        st.stack.push(out);
                     }
 
                     // ── MUL / AND keep an upper bound when they can ─────
                     0x02 | 0x16 => {
                         let a = st.pop();
                         let b = st.pop();
-                        st.consume(a);
-                        st.consume(b);
-                        let out = if a == V::Calldata || b == V::Calldata {
+                        let out = if let Some(call) = st.call_in(&[a, b]) {
+                            call
+                        } else if a == V::Calldata || b == V::Calldata {
                             V::Calldata
                         } else if op == 0x02 {
                             match (a, b) {
@@ -556,18 +603,63 @@ impl<'a> Interp<'a> {
                         continue 'paths;
                     }
 
+                    // ── memory: calldata taint survives a round trip ────
+                    //
+                    // One bit per path: has calldata-derived data been written
+                    // to memory? Words below 0x60 — the scratch space solc
+                    // hashes mapping keys in, and the free-memory pointer —
+                    // neither set nor read the bit; otherwise every mapping
+                    // access would taint every later MLOAD. So a value parked
+                    // in scratch and read back loses its taint: a deliberate,
+                    // narrow gap.
+                    0x52 | 0x53 => {                                // MSTORE, MSTORE8
+                        let off = st.pop();
+                        let val = st.pop();
+                        st.consume(off);
+                        st.consume(val);
+                        if val == V::Calldata && !is_low_memory(off) {
+                            st.mem_tainted = true;
+                        }
+                    }
+                    0x37 => {                                       // CALLDATACOPY
+                        let dest = st.pop();
+                        let src = st.pop();
+                        let len = st.pop();
+                        for v in [dest, src, len] {
+                            st.consume(v);
+                        }
+                        if len != V::Const(0) {
+                            st.mem_tainted = true;
+                        }
+                    }
+                    0x51 => {                                       // MLOAD
+                        let off = st.pop();
+                        st.consume(off);
+                        let out = if st.mem_tainted && !is_low_memory(off) {
+                            V::Calldata
+                        } else {
+                            V::Unknown
+                        };
+                        st.stack.push(out);
+                    }
+
                     // ── everything else: generic effect ─────────────────
                     _ => {
                         let o = lookup(op);
-                        let mut tainted = false;
-                        for _ in 0..o.stack_in.max(0) {
-                            let v = st.pop();
-                            if v == V::Calldata {
-                                tainted = true;
+                        let args: Vec<V> = (0..o.stack_in.max(0)).map(|_| st.pop()).collect();
+                        let tainted = args.contains(&V::Calldata);
+                        let fallback = if tainted { V::Calldata } else { V::Unknown };
+                        // Pure arithmetic and bitwise ops carry a call's success
+                        // flag through; anything else (a store, a hash, a log, a
+                        // call argument) is where the flag gets used.
+                        let out = if is_pure(op) {
+                            st.pure(&args, fallback)
+                        } else {
+                            for v in &args {
+                                st.consume(*v);
                             }
-                            st.consume(v);
-                        }
-                        let out = if tainted { V::Calldata } else { V::Unknown };
+                            fallback
+                        };
                         for _ in 0..o.stack_out.max(0) {
                             st.stack.push(out);
                         }

@@ -55,12 +55,18 @@ pub fn disassemble(bytecode: &[u8]) -> Disassembly {
             let raw = &bytecode[i + 1 .. i + 1 + avail];
             let hex = if raw.is_empty() { None } else { Some(hex::encode(raw)) };
             // A partial immediate has no numeric value; only a complete one does.
-            let num: Option<u64> = if !truncated && imm_len <= 8 {
-                let mut buf = [0u8; 8];
-                buf[8 - imm_len..].copy_from_slice(raw);
-                Some(u64::from_be_bytes(buf))
-            } else {
+            // Any width counts as long as the value fits in 64 bits: PUSH32
+            // 0x00…05 is the number 5, and missing it let a jump to it skip
+            // target validation. Leading zero bytes don't change the value.
+            let num: Option<u64> = if truncated {
                 None
+            } else {
+                let significant = &raw[raw.iter().position(|b| *b != 0).unwrap_or(raw.len())..];
+                (significant.len() <= 8).then(|| {
+                    let mut buf = [0u8; 8];
+                    buf[8 - significant.len()..].copy_from_slice(significant);
+                    u64::from_be_bytes(buf)
+                })
             };
             (hex, num)
         };

@@ -459,3 +459,25 @@ fn deployer_rejects_eip3541_prefix() {
     // Anything else starting the code is fine.
     assert!(wrap_deployer(&[0xfe, 0xef]).is_ok());
 }
+
+/// Codex: PUSH9..PUSH32 immediates were never decoded, so a wide PUSH of a
+/// small offset skipped jump-target validation.
+#[test]
+fn wide_push_jump_targets_are_validated() {
+    let zero32 = format!("PUSH32 0x{}", "00".repeat(32));
+    assert!(errors_of(&format!("{zero32}\nJUMP"))[0].contains("not a JUMPDEST"));
+    assert!(assemble(&format!("JUMPDEST\n{zero32}\nJUMP")).is_ok());
+}
+
+#[test]
+fn wide_immediates_decode_when_the_value_fits() {
+    let five = disassemble(&hex::decode(format!("7f{}05", "00".repeat(31))).unwrap());
+    assert_eq!(five.instructions[0].imm_u256, Some(5), "PUSH32 0x00…05 is 5");
+
+    let big = disassemble(&hex::decode(format!("7f{}", "11".repeat(32))).unwrap());
+    assert_eq!(big.instructions[0].imm_u256, None, "more than 64 significant bits");
+
+    // Exactly 8 significant bytes in a 20-byte push still fits.
+    let edge = disassemble(&hex::decode(format!("73{}{}", "00".repeat(12), "ff".repeat(8))).unwrap());
+    assert_eq!(edge.instructions[0].imm_u256, Some(u64::MAX));
+}

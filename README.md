@@ -182,10 +182,20 @@ addresses on the stack so internal-function returns resolve:
   the call's value, as it always is in compiler output; value identity isn't
   tracked, because it would split abstract states at every branch.
 - **Unchecked call return** — some path executes the call and ends
-  successfully without the success flag ever feeding a branch, comparison,
-  store or return. Tracked per path, so checking the flag on one branch does
-  not hide ignoring it on another. Paths that revert don't count: the revert
-  undoes the ignored failure.
+  successfully without the success flag ever reaching a branch, store, hash,
+  log, call argument or return. Transforming the flag (`iszero(ok)`,
+  `ok == 1`) carries it along rather than counting as a check, so
+  `CALL; ISZERO; POP` is unchecked. Tracked per path, so checking the flag on
+  one branch does not hide ignoring it on another. Paths that revert don't
+  count: the revert undoes the ignored failure.
+- **Calldata-controlled `DELEGATECALL`** — the target derives from calldata,
+  directly or through memory (`MSTORE`/`MLOAD`, `CALLDATACOPY`). Memory is
+  modelled as one bit per path. Words below `0x60` (scratch space and the
+  free-memory pointer) are excluded, because solc hashes every mapping key
+  there; so a target parked in scratch space and read back loses its taint, a
+  deliberate, narrow gap.
+- **Stack underflow halts the path**, as it does in the EVM, so code after an
+  underflow is never treated as reachable.
 - **Coverage is reported, not assumed.** Any unresolvable jump or exhausted
   state budget produces a `DATAFLOW_INCOMPLETE` finding and
   `dataflow_complete: false`. An absence of findings is only meaningful when
@@ -351,7 +361,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (83)
+cargo test                          # Rust: assembler, detectors, selectors (92)
 python3 python/test_hinsdale.py     # Python wrapper (8)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

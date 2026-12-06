@@ -589,3 +589,127 @@ fn solc_gas_limited_value_call_is_reentrancy() {
     assert!(r.dataflow_complete);
     assert_eq!(severity_of(&r, "SSTORE_AFTER_CALL"), Some(Severity::High), "got {:?}", patterns(&r));
 }
+
+// ── Regressions from the third Codex review ───────────────────────────────
+
+/// Codex: any opcode touching the flag used to count as checking it, so
+/// `CALL; ISZERO; POP` passed. Transforming the flag is not a check.
+#[test]
+fn transformed_then_discarded_flag_is_unchecked() {
+    let r = report_asm(&format!("{CALL_ALL_GAS}\nISZERO\nPOP\nSTOP"));
+    assert!(has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Control: a transformed flag that reaches a branch IS a check.
+#[test]
+fn transformed_then_branched_flag_is_checked() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        PUSH1 0x01
+        EQ                  ; ok == 1
+        ISZERO
+        PUSH fail
+        JUMPI
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: a calldata-supplied delegate target that passes through memory
+/// lost its taint and was reported HIGH instead of CRITICAL.
+#[test]
+fn calldata_through_memory_taints_delegate_target() {
+    let r = report_asm("
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH1 0x04
+        CALLDATALOAD        ; target from calldata ...
+        PUSH1 0x80
+        MSTORE              ; ... parked in memory ...
+        PUSH1 0x80
+        MLOAD               ; ... and read back
+        GAS
+        DELEGATECALL
+        POP
+        STOP
+    ");
+    assert_eq!(severity_of(&r, "DELEGATECALL"), Some(Severity::Critical), "got {:?}", patterns(&r));
+}
+
+#[test]
+fn calldatacopy_taints_memory_reads() {
+    let r = report_asm("
+        CALLDATASIZE
+        PUSH0
+        PUSH1 0x80
+        CALLDATACOPY        ; all of calldata into memory
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH1 0x84
+        MLOAD
+        GAS
+        DELEGATECALL
+        POP
+        STOP
+    ");
+    assert_eq!(severity_of(&r, "DELEGATECALL"), Some(Severity::Critical), "got {:?}", patterns(&r));
+}
+
+/// Control: a target from storage, routed through memory, stays HIGH —
+/// even after a calldata mapping key went through scratch space, which is
+/// how solc hashes every mapping access.
+#[test]
+fn storage_target_through_memory_stays_high() {
+    let r = report_asm("
+        PUSH1 0x04
+        CALLDATALOAD
+        PUSH0
+        MSTORE              ; mapping key in scratch: must not taint memory
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH1 0x01
+        SLOAD               ; target from storage
+        PUSH1 0x80
+        MSTORE
+        PUSH1 0x80
+        MLOAD
+        GAS
+        DELEGATECALL
+        POP
+        STOP
+    ");
+    assert_eq!(severity_of(&r, "DELEGATECALL"), Some(Severity::High), "got {:?}", patterns(&r));
+}
+
+/// Codex: underflow used to fabricate stack items and keep going. The EVM
+/// halts, so nothing after the underflow can execute.
+#[test]
+fn stack_underflow_halts_the_path() {
+    let r = report_asm("
+        ADD                 ; empty stack: halts here
+        CALLER
+        SELFDESTRUCT
+    ");
+    assert!(!has(&r, "SELFDESTRUCT"), "code after an underflow reported: {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+}
+
+/// Control: the same SELFDESTRUCT with a valid stack is reported.
+#[test]
+fn no_underflow_no_halt() {
+    let r = report_asm("
+        PUSH0
+        PUSH0
+        ADD
+        CALLER
+        SELFDESTRUCT
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}
