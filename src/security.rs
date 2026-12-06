@@ -66,7 +66,15 @@ fn finding(sev: Severity, title: &str, desc: &str, offset: Option<usize>, patter
     }
 }
 
+/// How deep deployed code is followed: a factory's constructor deploying a
+/// contract that itself deploys one. Beyond this, regions are not analysed.
+const MAX_DEPLOY_DEPTH: usize = 3;
+
 pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
+    analyze_at_depth(disasm, 0)
+}
+
+fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     let instrs = &disasm.instructions;
     let facts  = dataflow::analyze(disasm);
     let mut findings: Vec<Finding> = Vec::new();
@@ -340,6 +348,53 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
         ));
     }
 
+    // ── Deployed code ──────────────────────────────────────────────────────
+    //
+    // Given creation bytecode, the constructor copies the runtime out of its
+    // own code and returns it. To the constructor that runtime is data —
+    // liveness rightly excludes it — but it is the contract that will
+    // actually run, so each deployed region is analysed as its own contract
+    // and its findings reported at their offsets within this input.
+    let mut unresolved_jumps = facts.unresolved_jumps;
+    let mut dataflow_complete = facts.complete;
+    if !facts.deployed.is_empty() {
+        let code = dataflow::reconstruct(disasm);
+        for &(off, len) in &facts.deployed {
+            if depth + 1 >= MAX_DEPLOY_DEPTH {
+                findings.push(finding(
+                    Severity::Info,
+                    "Deployed code not analysed",
+                    &format!(
+                        "Code deployed from 0x{off:04x} ({len} bytes) is nested {MAX_DEPLOY_DEPTH} \
+                         constructors deep and was not analysed"
+                    ),
+                    Some(off),
+                    "DEPLOYED_NOT_ANALYZED",
+                ));
+                dataflow_complete = false;
+                continue;
+            }
+            let sub = analyze_at_depth(&crate::disasm::disassemble(&code[off..off + len]), depth + 1);
+            for mut f in sub.findings {
+                f.offset = f.offset.map(|o| o + off);
+                f.description = format!(
+                    "{} [in the deployed runtime: {len} bytes at 0x{off:04x}]",
+                    f.description
+                );
+                findings.push(f);
+            }
+            has_selfdestruct |= sub.has_selfdestruct;
+            has_delegatecall |= sub.has_delegatecall;
+            has_create2      |= sub.has_create2;
+            has_staticcall   |= sub.has_staticcall;
+            sstore_count     += sub.sstore_count;
+            sload_count      += sub.sload_count;
+            call_count       += sub.call_count;
+            unresolved_jumps += sub.unresolved_jumps;
+            dataflow_complete &= sub.dataflow_complete;
+        }
+    }
+
     // ── Risk score ─────────────────────────────────────────────────────────
     let mut risk: u32 = 0;
     for f in &findings {
@@ -364,7 +419,7 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
         call_count,
         risk_score,
         metadata_start:    facts.metadata_start,
-        dataflow_complete: facts.complete,
-        unresolved_jumps:  facts.unresolved_jumps,
+        dataflow_complete,
+        unresolved_jumps,
     }
 }

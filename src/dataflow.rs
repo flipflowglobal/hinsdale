@@ -114,6 +114,11 @@ pub struct Facts {
     pub unresolved_jumps: usize,
     /// False when a state cap or the step budget cut exploration short.
     pub complete:         bool,
+    /// Code regions (offset, length) this bytecode deploys: copied out of
+    /// its own code with CODECOPY and handed back with RETURN, as every
+    /// constructor does. To the constructor they are data, so liveness
+    /// excludes them; the security pass analyses each as its own contract.
+    pub deployed:         Vec<(usize, usize)>,
 }
 
 impl Facts {
@@ -133,7 +138,7 @@ fn is_external_call(op: u8) -> bool {
 
 /// Rebuild the raw bytes from a disassembly. Exact, because the disassembler
 /// accounts for every input byte — including partial PUSH immediates.
-fn reconstruct(dis: &Disassembly) -> Vec<u8> {
+pub(crate) fn reconstruct(dis: &Disassembly) -> Vec<u8> {
     let mut out = Vec::with_capacity(dis.total_bytes);
     for ins in &dis.instructions {
         out.push(ins.opcode);
@@ -220,6 +225,9 @@ struct State {
     used:       Vec<u16>,
     /// Calldata-derived data has been written to memory on this path.
     mem_tainted: bool,
+    /// Storage writes after a call on this path: (call id, SSTORE offset).
+    /// Reported only if the path commits; a revert undoes them.
+    pending:    Vec<(u16, usize)>,
 }
 
 impl State {
@@ -232,6 +240,7 @@ impl State {
         self.executed.hash(&mut h);
         self.used.hash(&mut h);
         self.mem_tainted.hash(&mut h);
+        self.pending.hash(&mut h);
         h.finish()
     }
 
@@ -299,6 +308,10 @@ struct Interp<'a> {
     reached:    Vec<bool>,
     unresolved: usize,
     complete:   bool,
+    /// CODECOPY regions with constant offset and length, and the constant
+    /// lengths RETURN hands back — matched up to find deployed code.
+    codecopies: FxHashSet<(u64, u64)>,
+    returns:    FxHashSet<u64>,
 }
 
 impl<'a> Interp<'a> {
@@ -309,6 +322,24 @@ impl<'a> Interp<'a> {
             if st.used.binary_search(id).is_err() {
                 self.calls[*id as usize].discarded = true;
             }
+        }
+        self.commit_pending(st);
+    }
+
+    /// Exploration lost this path (an unresolved jump, a budget cap). Whether
+    /// it would have committed is unknown, so its storage-after-call writes
+    /// are reported: for reentrancy, unknown must not read as safe. (Its
+    /// unused call flags are not: their later use is equally unknown.)
+    fn lose_path(&mut self, st: &State) {
+        self.commit_pending(st);
+    }
+
+    fn commit_pending(&mut self, st: &State) {
+        for (cid, sstore) in &st.pending {
+            self.reentrancy.insert(ReentrancyFact {
+                call_offset:   self.calls[*cid as usize].offset,
+                sstore_offset: *sstore,
+            });
         }
     }
 
@@ -325,7 +356,7 @@ impl<'a> Interp<'a> {
         let mut work: Vec<State> = vec![State {
             pc: 0, stack: Vec::new(), after_call: None, pre_slots: Vec::new(),
             sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
-            mem_tainted: false,
+            mem_tainted: false, pending: Vec::new(),
         }];
         let mut steps = 0usize;
 
@@ -337,6 +368,7 @@ impl<'a> Interp<'a> {
             }
             if at.len() > MAX_STATES_PER_PC {
                 self.complete = false;
+                self.lose_path(&st);
                 continue;
             }
 
@@ -348,6 +380,7 @@ impl<'a> Interp<'a> {
                 steps += 1;
                 if steps > MAX_STEPS || st.stack.len() > MAX_STACK {
                     self.complete = false;
+                    self.lose_path(&st);
                     continue 'paths;
                 }
 
@@ -482,10 +515,10 @@ impl<'a> Interp<'a> {
                                     _ => false,
                                 };
                                 if !guard_restore {
-                                    self.reentrancy.insert(ReentrancyFact {
-                                        call_offset:   self.calls[cid as usize].offset,
-                                        sstore_offset: ins.offset,
-                                    });
+                                    let fact = (cid, ins.offset);
+                                    if let Err(at) = st.pending.binary_search(&fact) {
+                                        st.pending.insert(at, fact);
+                                    }
                                 }
                             }
                         }
@@ -536,10 +569,13 @@ impl<'a> Interp<'a> {
                             fact.target_from_calldata = true;
                         }
 
-                        // CALL and CALLCODE hand control to foreign code that
-                        // can call back in. STATICCALL cannot write state, and
-                        // DELEGATECALL's risk is reported on its own.
-                        if matches!(op, 0xf1 | 0xf2) && !stipend {
+                        // CALL, CALLCODE and DELEGATECALL all run foreign code
+                        // that can call back in before this frame's later
+                        // writes land — delegated code included, since it can
+                        // make external calls of its own. STATICCALL's callee
+                        // can re-enter only read-only, so it cannot act on the
+                        // stale state by writing.
+                        if matches!(op, 0xf1 | 0xf2 | 0xf4) && !stipend {
                             st.after_call = Some(id);
                         }
                         insert_sorted(&mut st.executed, id);
@@ -556,6 +592,7 @@ impl<'a> Interp<'a> {
                             }
                             None => {
                                 self.unresolved += 1;
+                                self.lose_path(&st);
                             }
                         }
                         continue 'paths;
@@ -577,6 +614,7 @@ impl<'a> Interp<'a> {
                                 }
                                 None => {
                                     self.unresolved += 1;
+                                    self.lose_path(&st);
                                 }
                             }
                         }
@@ -591,9 +629,14 @@ impl<'a> Interp<'a> {
                     // ── terminators ─────────────────────────────────────
                     _ if is_terminator(op) => {
                         let k = lookup(op).stack_in.max(0) as usize;
-                        for _ in 0..k {
-                            let v = st.pop();
-                            st.consume(v);
+                        let args: Vec<V> = (0..k).map(|_| st.pop()).collect();
+                        for v in &args {
+                            st.consume(*v);
+                        }
+                        if op == 0xf3 {
+                            if let V::Const(len) = args[1] {    // RETURN(offset, length)
+                                self.returns.insert(len);
+                            }
                         }
                         // STOP, RETURN and SELFDESTRUCT commit the path's
                         // effects; REVERT and invalid opcodes roll them back.
@@ -619,6 +662,17 @@ impl<'a> Interp<'a> {
                         st.consume(val);
                         if val == V::Calldata && !is_low_memory(off) {
                             st.mem_tainted = true;
+                        }
+                    }
+                    0x39 => {                                       // CODECOPY
+                        let dest = st.pop();
+                        let src = st.pop();
+                        let len = st.pop();
+                        for v in [dest, src, len] {
+                            st.consume(v);
+                        }
+                        if let (V::Const(o), V::Const(l)) = (src, len) {
+                            self.codecopies.insert((o, l));
                         }
                     }
                     0x37 => {                                       // CALLDATACOPY
@@ -708,6 +762,8 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         reached: vec![false; n_ins],
         unresolved: 0,
         complete: true,
+        codecopies: FxHashSet::default(),
+        returns: FxHashSet::default(),
     };
     if n_ins > 0 {
         it.run();
@@ -740,7 +796,23 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     let mut reentrancy: Vec<ReentrancyFact> = it.reentrancy.into_iter().collect();
     reentrancy.sort_by_key(|r| (r.sstore_offset, r.call_offset));
 
+    // Deployed code: a constant region copied out of this code whose length
+    // is what RETURN hands back, never itself executed here. That is the
+    // constructor shape solc emits (and asm::wrap_deployer builds).
+    let mut deployed: Vec<(usize, usize)> = it.codecopies.iter()
+        .filter(|(_, len)| *len > 0 && it.returns.contains(len))
+        .map(|(off, len)| (*off as usize, *len as usize))
+        .filter(|(off, len)| off.checked_add(*len).is_some_and(|end| end <= code.len()))
+        .filter(|(off, len)| {
+            dis.instructions.iter().zip(&it.reached)
+                .all(|(ins, r)| !*r || ins.offset < *off || ins.offset >= off + len)
+        })
+        .collect();
+    deployed.sort_unstable();
+    deployed.dedup();
+
     Facts {
+        deployed,
         live: if exact { it.reached.clone() } else { linear_live(dis, metadata_start) },
         metadata_start,
         calls: it.calls,

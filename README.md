@@ -167,7 +167,9 @@ explores from offset 0, follows both arms of every branch, and tracks return
 addresses on the stack so internal-function returns resolve:
 
 - **Reentrancy** — a storage write that executes after a gas-forwarding
-  external call *on the same path*. Not flagged: calls whose callee gets at
+  `CALL`, `CALLCODE` or `DELEGATECALL` (delegated code can make calls of its
+  own) *on the same path*, reported only if that path commits or exploration
+  lost it — a path that reverts undoes the write. Not flagged: calls whose callee gets at
   most 2300 gas, and the release of a proven
   reentrancy guard — a constant slot that was read, then set to a constant
   before the call, and set to a *different* constant after it. Anything else
@@ -194,6 +196,11 @@ addresses on the stack so internal-function returns resolve:
   free-memory pointer) are excluded, because solc hashes every mapping key
   there; so a target parked in scratch space and read back loses its taint, a
   deliberate, narrow gap.
+- **Creation bytecode is followed into the code it deploys.** A constructor
+  copies its runtime out of its own code with `CODECOPY` and hands it back
+  with `RETURN`; to the constructor that runtime is data. Each deployed
+  region is analysed as its own contract and its findings reported at their
+  offsets within the input, so init code and runtime report the same issues.
 - **Stack underflow halts the path**, as it does in the EVM, so code after an
   underflow is never treated as reachable.
 - **Coverage is reported, not assumed.** Any unresolvable jump or exhausted
@@ -361,7 +368,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (92)
+cargo test                          # Rust: assembler, detectors, selectors (97)
 python3 python/test_hinsdale.py     # Python wrapper (8)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

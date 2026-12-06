@@ -713,3 +713,112 @@ fn no_underflow_no_halt() {
     ");
     assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
 }
+
+// ── Regressions from the fourth Codex review ──────────────────────────────
+
+/// Codex: given creation bytecode, the runtime it deploys is data to the
+/// constructor, so liveness skipped it — and a CRITICAL SELFDESTRUCT in the
+/// deployed contract vanished while coverage still read complete. Real solc
+/// init code must surface the runtime's findings.
+#[test]
+fn solc_init_code_reports_the_deployed_runtimes_findings() {
+    let init = report_hex(include_str!("fixtures/destructible.init.hex"));
+    let runtime = report_hex(include_str!("fixtures/destructible.runtime.hex"));
+    assert_eq!(severity_of(&init, "SELFDESTRUCT"), Some(Severity::Critical), "got {:?}", patterns(&init));
+
+    // Reported at its real offset within the init code, and labelled.
+    let in_init = init.findings.iter().find(|f| f.pattern == "SELFDESTRUCT").unwrap();
+    let in_rt = runtime.findings.iter().find(|f| f.pattern == "SELFDESTRUCT").unwrap();
+    assert!(in_init.offset.unwrap() > in_rt.offset.unwrap(), "offset must be shifted into the init code");
+    assert!(in_init.description.contains("deployed runtime"), "{}", in_init.description);
+
+    let init = report_hex(include_str!("fixtures/reentrant_vault.init.hex"));
+    assert!(has(&init, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&init));
+}
+
+/// The same holds for the assembler's own 13-byte deployer, for every
+/// runtime fixture: wrapping must never hide a finding.
+#[test]
+fn wrapped_runtimes_keep_every_finding() {
+    let fixtures = [
+        include_str!("fixtures/reentrant_vault.runtime.hex"),
+        include_str!("fixtures/unchecked_call.runtime.hex"),
+        include_str!("fixtures/timestamp_gate.runtime.hex"),
+        include_str!("fixtures/arbitrary_delegate.runtime.hex"),
+        include_str!("fixtures/tx_origin_auth.runtime.hex"),
+        include_str!("fixtures/destructible.runtime.hex"),
+        include_str!("fixtures/hinsdale_receiver.runtime.hex"),
+        include_str!("fixtures/gas_limited_value_call.runtime.hex"),
+        include_str!("fixtures/transfer_then_write.runtime.hex"),
+    ];
+    for hex_text in fixtures {
+        let runtime = hex::decode(hex_text.trim()).unwrap();
+        let init = hinsdale::asm::wrap_deployer(&runtime).unwrap();
+        let (ra, rb) = (analyze_security(&disassemble(&runtime)), analyze_security(&disassemble(&init)));
+        let mut a = patterns(&ra);
+        let mut b = patterns(&rb);
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "wrapping changed the findings");
+    }
+}
+
+/// Codex: DELEGATECALL runs foreign code that can call back in, so a write
+/// after it is a write after an interaction.
+#[test]
+fn write_after_delegatecall_is_reentrancy() {
+    let r = report_asm(&format!("
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH1 0x01
+        SLOAD               ; implementation from storage
+        GAS
+        DELEGATECALL
+        {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: a write after a call on a path that then reverts is undone with
+/// everything else, so it is not reported.
+#[test]
+fn write_after_call_on_a_reverting_path_is_not_reported() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        POP
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        PUSH0
+        PUSH0
+        REVERT              ; the write, and the call, are rolled back
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// But a path exploration loses might commit, so its write is reported:
+/// for reentrancy, unknown must not read as safe.
+#[test]
+fn write_after_call_on_a_lost_path_is_reported() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        PUSH1 0x20
+        CALLDATALOAD
+        JUMP                ; unresolvable: the path's outcome is unknown
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
