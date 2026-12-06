@@ -124,7 +124,7 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
                 // Prefer the dataflow answer: does the target derive from
                 // calldata on any path that reaches this call? Fall back to
                 // the look-back window only when the interpreter never got here.
-                let addr_from_calldata = match facts.call(ins.offset) {
+                let addr_from_calldata = match facts.call_at(i) {
                     Some(c) if c.reached => c.target_from_calldata,
                     _ => instrs[..i].iter().rev().take(10)
                         .any(|x| x.opcode == 0x35 || x.opcode == 0x36),
@@ -274,9 +274,7 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     // ignoring it on another. Reverting paths and paths exploration lost are
     // not counted — the first is harmless, the second unknown.
     for c in &facts.calls {
-        let live = instrs.iter().position(|x| x.offset == c.offset)
-            .is_some_and(|i| facts.live[i]);
-        if live && c.reached && c.discarded {
+        if facts.live[c.index] && c.reached && c.discarded {
             let mnemonic = crate::opcodes::lookup(c.opcode).mnemonic;
             findings.push(finding(
                 Severity::Medium,
@@ -298,7 +296,7 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     // so, rather than let an absence of findings read as a clean result.
     let unreached: Vec<usize> = facts.calls.iter()
         .filter(|c| !c.reached)
-        .filter(|c| instrs.iter().position(|x| x.offset == c.offset).is_some_and(|i| facts.live[i]))
+        .filter(|c| facts.live[c.index])
         .map(|c| c.offset)
         .collect();
     // Any unresolved jump means some paths went unexplored, even when every

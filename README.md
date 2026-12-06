@@ -169,7 +169,10 @@ addresses on the stack so internal-function returns resolve:
 - **Reentrancy** — a storage write that executes after a gas-forwarding
   `CALL`, `CALLCODE` or `DELEGATECALL` (delegated code can make calls of its
   own) *on the same path*, reported only if that path commits or exploration
-  lost it — a path that reverts undoes the write. Not flagged: calls whose callee gets at
+  lost it — a path that reverts undoes the write. A branch on the call's
+  success flag tells each side the outcome: where the call is known to have
+  failed, its callee and any re-entry through it were rolled back, so writes
+  there are not reported. Other calls on the path still count. Not flagged: calls whose callee gets at
   most 2300 gas, and the release of a proven
   reentrancy guard — a constant slot that was read, then set to a constant
   before the call, and set to a *different* constant after it. Anything else
@@ -202,7 +205,8 @@ addresses on the stack so internal-function returns resolve:
   region is analysed as its own contract and its findings reported at their
   offsets within the input, so init code and runtime report the same issues.
 - **Stack underflow halts the path**, as it does in the EVM, so code after an
-  underflow is never treated as reachable.
+  underflow is never treated as reachable. So do `RJUMP`/`RJUMPI`/`RJUMPV`,
+  which exist only inside EOF containers and are undefined in legacy code.
 - **Coverage is reported, not assumed.** Any unresolvable jump or exhausted
   state budget produces a `DATAFLOW_INCOMPLETE` finding and
   `dataflow_complete: false`. An absence of findings is only meaningful when
@@ -368,7 +372,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (97)
+cargo test                          # Rust: assembler, detectors, selectors (104)
 python3 python/test_hinsdale.py     # Python wrapper (8)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

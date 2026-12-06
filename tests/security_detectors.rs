@@ -822,3 +822,134 @@ fn write_after_call_on_a_lost_path_is_reported() {
     "));
     assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
 }
+
+// ── Regressions from the fifth Codex review ───────────────────────────────
+
+/// Codex: a write only on the branch where the call FAILED was reported, but
+/// a failed call rolls back its callee and any re-entry through it.
+#[test]
+fn write_after_a_failed_call_is_not_reentrancy() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        PUSH ok
+        JUMPI               ; jump when the call succeeded
+        PUSH0               ; fallthrough: the call failed
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+    ok:
+        JUMPDEST
+        STOP
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "failure-only write flagged: {:?}", patterns(&r));
+}
+
+/// Control: the same write on the branch where the call SUCCEEDED is flagged.
+#[test]
+fn write_after_a_successful_call_is_reentrancy() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        PUSH ok
+        JUMPI
+        STOP                ; the call failed: nothing to do
+    ok:
+        JUMPDEST            ; the call succeeded
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Control: when the branch condition is some other function of the flag,
+/// neither side's outcome is known, so both stay interactions.
+#[test]
+fn unknown_polarity_keeps_the_interaction() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        PUSH1 0x07
+        ADD                 ; ok + 7: always nonzero, says nothing usable
+        PUSH ok
+        JUMPI
+        STOP
+    ok:
+        JUMPDEST
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Control: one call failing does not excuse an earlier call that succeeded.
+#[test]
+fn a_failed_call_does_not_excuse_an_earlier_successful_one() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}      ; first call: succeeded
+        {CALL_ALL_GAS}
+        PUSH ok
+        JUMPI
+        PUSH0                                 ; second call failed ...
+        PUSH0
+        CALLDATALOAD
+        SSTORE                                ; ... but the first still re-enters
+        STOP
+    ok:
+        JUMPDEST
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: RJUMP / RJUMPI / RJUMPV are EOF-only. In legacy bytecode they are
+/// undefined and halt like INVALID, so nothing after them runs.
+#[test]
+fn eof_only_opcodes_halt_legacy_code() {
+    for op in [0xe0u8, 0xe1, 0xe2] {
+        let r = analyze_security(&disassemble(&[0x33, op, 0xff]));   // CALLER; op; SELFDESTRUCT
+        assert!(!has(&r, "SELFDESTRUCT"), "0x{op:02x} fell through: {:?}", patterns(&r));
+    }
+}
+
+/// Codex: call ids were u16, so a 65,536th reachable call had none and
+/// indexing it panicked — an abort under the release profile. It must
+/// produce a report.
+#[test]
+fn more_than_65535_calls_do_not_panic() {
+    let mut code = Vec::new();
+    for _ in 0..65_537 {
+        code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf1, 0x50]);
+    }
+    code.push(0x00);
+    let r = analyze_security(&disassemble(&code));
+    assert!(r.call_count >= 65_537);
+    assert!(has(&r, "UNCHECKED_CALL"), "every flag here is popped");
+}
+
+/// A write between the call and the branch on its outcome is dropped on the
+/// side where the call failed. Here only that side commits.
+#[test]
+fn write_before_the_branch_is_dropped_where_the_call_failed() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE              ; after the call, before its outcome is examined
+        PUSH ok
+        JUMPI
+        STOP                ; call failed: commits, but nothing re-entered
+    ok:
+        JUMPDEST
+        PUSH0
+        PUSH0
+        REVERT              ; call succeeded: reverts, undoing the write
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}

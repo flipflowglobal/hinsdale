@@ -52,6 +52,24 @@ const STIPEND: u64 = 2300;
 /// Constant-key slots remembered as written before a call (guard detection).
 const MAX_PRE_SLOTS: usize = 8;
 
+/// What a call's success flag has been turned into. ISZERO flips it; any
+/// other transformation loses track of which way round it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Pol {
+    /// nonzero ⇔ the call succeeded
+    Pos,
+    /// nonzero ⇔ the call failed (`iszero(ok)`)
+    Neg,
+    /// some other function of the flag
+    Any,
+}
+
+impl Pol {
+    fn flip(self) -> Pol {
+        match self { Pol::Pos => Pol::Neg, Pol::Neg => Pol::Pos, Pol::Any => Pol::Any }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum V {
     Const(u64),
@@ -59,7 +77,7 @@ enum V {
     ZeroTest,
     TransferGas(u64),
     Gas,
-    Call(u16),
+    Call(u32, Pol),
     Calldata,
     Unknown,
 }
@@ -78,6 +96,9 @@ impl V {
 #[derive(Debug, Clone)]
 pub struct CallFact {
     pub offset:   usize,
+    /// Index into the disassembly's instructions, so callers can look up
+    /// liveness directly instead of scanning for the offset.
+    pub index:    usize,
     pub opcode:   u8,
     /// The interpreter reached this instruction on at least one path.
     pub reached:  bool,
@@ -122,14 +143,20 @@ pub struct Facts {
 }
 
 impl Facts {
-    pub fn call(&self, offset: usize) -> Option<&CallFact> {
-        self.calls.iter().find(|c| c.offset == offset)
+    /// The call fact for the instruction at `index`. Facts are stored in
+    /// instruction order, so this is a binary search, not a scan.
+    pub fn call_at(&self, index: usize) -> Option<&CallFact> {
+        self.calls.binary_search_by_key(&index, |c| c.index).ok().map(|k| &self.calls[k])
     }
 }
 
 fn is_terminator(op: u8) -> bool {
     matches!(op, 0x00 | 0x56 | 0xf3 | 0xfd | 0xfe | 0xff)
         || lookup(op).category == OpcodeCategory::Invalid
+        // RJUMP / RJUMPI / RJUMPV exist only inside EOF containers. In the
+        // legacy bytecode analysed here they are undefined, and executing one
+        // halts exactly like INVALID. The table files them under Flow.
+        || matches!(op, 0xe0..=0xe2)
 }
 
 fn is_external_call(op: u8) -> bool {
@@ -213,7 +240,10 @@ fn linear_live(dis: &Disassembly, metadata_start: Option<usize>) -> Vec<bool> {
 struct State {
     pc:         usize,          // instruction index
     stack:      Vec<V>,
-    after_call: Option<u16>,    // most recent re-entrant call on this path
+    /// Re-entrant calls on this path not known to have failed. A failed call
+    /// rolls back the callee — and any re-entry into us — so writes after it
+    /// cannot act on stale state.
+    interactions: Vec<u32>,
     /// Guard candidates: (slot, value) constant writes made before any
     /// re-entrant call, to a constant slot this path had already SLOADed.
     pre_slots:  Vec<(u64, u64)>,
@@ -221,20 +251,20 @@ struct State {
     sloaded:    Vec<u64>,
     /// External calls executed on this path, and those whose success flag
     /// this path consumed. Sorted, deduplicated.
-    executed:   Vec<u16>,
-    used:       Vec<u16>,
+    executed:   Vec<u32>,
+    used:       Vec<u32>,
     /// Calldata-derived data has been written to memory on this path.
     mem_tainted: bool,
     /// Storage writes after a call on this path: (call id, SSTORE offset).
     /// Reported only if the path commits; a revert undoes them.
-    pending:    Vec<(u16, usize)>,
+    pending:    Vec<(u32, usize)>,
 }
 
 impl State {
     fn fingerprint(&self) -> u64 {
         let mut h = FxHasher::default();
         self.stack.hash(&mut h);
-        self.after_call.hash(&mut h);
+        self.interactions.hash(&mut h);
         self.pre_slots.hash(&mut h);
         self.sloaded.hash(&mut h);
         self.executed.hash(&mut h);
@@ -252,7 +282,7 @@ impl State {
     /// argument, a return. If it carries a call's success flag, that call's
     /// result was used on this path.
     fn consume(&mut self, v: V) {
-        if let V::Call(id) = v {
+        if let V::Call(id, _) = v {
             insert_sorted(&mut self.used, id);
         }
     }
@@ -261,7 +291,7 @@ impl State {
     fn call_in(&mut self, args: &[V]) -> Option<V> {
         let mut found = None;
         for v in args {
-            if let V::Call(_) = v {
+            if let V::Call(..) = v {
                 match found {
                     None => found = Some(*v),
                     // Two flags combined into one value: only one tag fits,
@@ -277,8 +307,20 @@ impl State {
     /// Result of a pure op. A success flag passes through transformations —
     /// `iszero(ok)` is still the flag, not a check of it. It only counts as
     /// used when it reaches a sink, so `CALL; ISZERO; POP` is unchecked.
-    fn pure(&mut self, args: &[V], otherwise: V) -> V {
-        self.call_in(args).unwrap_or(otherwise)
+    fn pure(&mut self, op: u8, args: &[V], otherwise: V) -> V {
+        match self.call_in(args) {
+            Some(V::Call(id, pol)) if op == 0x15 => V::Call(id, pol.flip()),   // ISZERO
+            Some(V::Call(id, _))                 => V::Call(id, Pol::Any),
+            _ => otherwise,
+        }
+    }
+
+    /// On this path the call is known to have failed: its callee, and any
+    /// re-entry through it, was rolled back. It is no longer an interaction,
+    /// and writes already attributed to it are not reentrancy.
+    fn call_failed(&mut self, id: u32) {
+        self.interactions.retain(|c| *c != id);
+        self.pending.retain(|(c, _)| *c != id);
     }
 }
 
@@ -302,7 +344,7 @@ struct Interp<'a> {
     dis:        &'a Disassembly,
     index_of:   FxHashMap<usize, usize>,   // byte offset → instruction index
     jumpdests:  FxHashSet<usize>,
-    call_id:    FxHashMap<usize, u16>,     // instruction index → call id
+    call_id:    FxHashMap<usize, u32>,     // instruction index → call id
     calls:      Vec<CallFact>,
     reentrancy: FxHashSet<ReentrancyFact>,
     reached:    Vec<bool>,
@@ -354,7 +396,7 @@ impl<'a> Interp<'a> {
     fn run(&mut self) {
         let mut seen: FxHashMap<usize, FxHashSet<u64>> = FxHashMap::default();
         let mut work: Vec<State> = vec![State {
-            pc: 0, stack: Vec::new(), after_call: None, pre_slots: Vec::new(),
+            pc: 0, stack: Vec::new(), interactions: Vec::new(), pre_slots: Vec::new(),
             sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
             mem_tainted: false, pending: Vec::new(),
         }];
@@ -436,7 +478,7 @@ impl<'a> Interp<'a> {
                         let k = lookup(op).stack_in as usize;
                         let args: Vec<V> = (0..k).map(|_| st.pop()).collect();
                         let default = if op == 0x15 { V::ZeroTest } else { V::Le(1) };
-                        let out = st.pure(&args, default);
+                        let out = st.pure(op, &args, default);
                         st.stack.push(out);
                     }
 
@@ -444,8 +486,8 @@ impl<'a> Interp<'a> {
                     0x02 | 0x16 => {
                         let a = st.pop();
                         let b = st.pop();
-                        let out = if let Some(call) = st.call_in(&[a, b]) {
-                            call
+                        let out = if let Some(V::Call(id, _)) = st.call_in(&[a, b]) {
+                            V::Call(id, Pol::Any)
                         } else if a == V::Calldata || b == V::Calldata {
                             V::Calldata
                         } else if op == 0x02 {
@@ -486,8 +528,8 @@ impl<'a> Interp<'a> {
                         let val = st.pop();
                         st.consume(key);
                         st.consume(val);
-                        match st.after_call {
-                            None => {
+                        match st.interactions.is_empty() {
+                            true => {
                                 // A guard candidate: a constant written to a
                                 // constant slot this path already read — the
                                 // `require(status != ENTERED); status = ENTERED`
@@ -503,7 +545,7 @@ impl<'a> Interp<'a> {
                                     }
                                 }
                             }
-                            Some(cid) => {
+                            false => {
                                 // A guard release writes a *different* constant
                                 // back to a guard-candidate slot. Anything else
                                 // after the call — a computed value, the same
@@ -515,9 +557,8 @@ impl<'a> Interp<'a> {
                                     _ => false,
                                 };
                                 if !guard_restore {
-                                    let fact = (cid, ins.offset);
-                                    if let Err(at) = st.pending.binary_search(&fact) {
-                                        st.pending.insert(at, fact);
+                                    for cid in st.interactions.clone() {
+                                        insert_sorted(&mut st.pending, (cid, ins.offset));
                                     }
                                 }
                             }
@@ -576,10 +617,10 @@ impl<'a> Interp<'a> {
                         // can re-enter only read-only, so it cannot act on the
                         // stale state by writing.
                         if matches!(op, 0xf1 | 0xf2 | 0xf4) && !stipend {
-                            st.after_call = Some(id);
+                            insert_sorted(&mut st.interactions, id);
                         }
                         insert_sorted(&mut st.executed, id);
-                        st.stack.push(V::Call(id));
+                        st.stack.push(V::Call(id, Pol::Pos));
                     }
 
                     // ── control flow ────────────────────────────────────
@@ -605,11 +646,22 @@ impl<'a> Interp<'a> {
                         let take   = !matches!(cond, V::Const(0));
                         let fall   = !matches!(cond, V::Const(c) if c != 0);
 
+                        // Branching on a success flag tells each side the
+                        // outcome: the jump is taken when cond is nonzero.
+                        let (failed_if_taken, failed_if_fall) = match cond {
+                            V::Call(id, Pol::Pos) => (None, Some(id)),
+                            V::Call(id, Pol::Neg) => (Some(id), None),
+                            _ => (None, None),
+                        };
+
                         if take {
                             match self.resolve(target) {
                                 Some(next) => {
                                     let mut branch = st.clone();
                                     branch.pc = next;
+                                    if let Some(id) = failed_if_taken {
+                                        branch.call_failed(id);
+                                    }
                                     work.push(branch);
                                 }
                                 None => {
@@ -620,6 +672,9 @@ impl<'a> Interp<'a> {
                         }
                         if !fall {
                             continue 'paths;
+                        }
+                        if let Some(id) = failed_if_fall {
+                            st.call_failed(id);
                         }
                         st.pc += 1;
                         work.push(st);
@@ -707,7 +762,7 @@ impl<'a> Interp<'a> {
                         // flag through; anything else (a store, a hash, a log, a
                         // call argument) is where the flag gets used.
                         let out = if is_pure(op) {
-                            st.pure(&args, fallback)
+                            st.pure(op, &args, fallback)
                         } else {
                             for v in &args {
                                 st.consume(*v);
@@ -743,10 +798,14 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     let mut calls = Vec::new();
     for (i, ins) in dis.instructions.iter().enumerate() {
         index_of.insert(ins.offset, i);
-        if is_external_call(ins.opcode) && calls.len() < u16::MAX as usize {
-            call_id.insert(i, calls.len() as u16);
+        if is_external_call(ins.opcode) {
+            // u32: an input cannot hold 2^32 call opcodes, so every reachable
+            // call has an id. (A u16 cap used to leave the 65,536th call
+            // without one, and reaching it panicked — aborting the process
+            // under the release profile's panic = "abort".)
+            call_id.insert(i, calls.len() as u32);
             calls.push(CallFact {
-                offset: ins.offset, opcode: ins.opcode, reached: false, discarded: false,
+                offset: ins.offset, index: i, opcode: ins.opcode, reached: false, discarded: false,
                 stipend_only: false, target_from_calldata: false,
             });
         }
