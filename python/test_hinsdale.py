@@ -110,6 +110,18 @@ class RustBackend(unittest.TestCase):
         self.assertEqual(r.security.unresolved_jumps, 1)
         self.assertEqual(r.raw["security"]["dataflow_complete"], r.security.dataflow_complete)
 
+    def test_older_cli_output_still_parses(self):
+        # A hinsdale-cli built before coverage reporting omits these fields.
+        # Missing must read as "not known complete", not raise KeyError.
+        r = Hinsdale().analyze(fixture("reentrant_vault"))
+        data = dict(r.raw)
+        data["security"] = {k: v for k, v in data["security"].items()
+                            if k not in ("dataflow_complete", "unresolved_jumps")}
+        old = hinsdale._parse_report(data)
+        self.assertFalse(old.security.dataflow_complete)
+        self.assertIsNone(old.security.unresolved_jumps)
+        self.assertEqual([f.pattern for f in old.findings], [f.pattern for f in r.findings])
+
     def test_env_var_overrides_discovery(self):
         os.environ["HINSDALE_CLI"] = str(BINARY)
         try:

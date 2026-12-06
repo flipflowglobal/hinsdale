@@ -1421,3 +1421,204 @@ fn a_copy_on_one_path_does_not_explain_a_return_on_another() {
     assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
     assert!(!r.dataflow_complete);
 }
+
+// ── Regressions from the eleventh Codex review ────────────────────────────
+
+/// Codex: call ids are per instruction, so in a loop the first iteration's
+/// check marked the id used and a later iteration discarding its own result
+/// went unreported. The marker on the stack makes iteration 1 check and
+/// iteration 2 discard, deterministically.
+#[test]
+fn a_later_iteration_discarding_its_result_is_unchecked() {
+    let r = report_asm(&format!("
+        PUSH0               ; marker: 0 on the first iteration
+    top:
+        JUMPDEST
+        {CALL_ALL_GAS}
+        SWAP1               ; [ok, marker]
+        PUSH later
+        JUMPI               ; later iterations → discard
+        ISZERO              ; first iteration: checked
+        PUSH fail
+        JUMPI
+        PUSH1 0x01
+        PUSH top
+        JUMP
+    later:
+        JUMPDEST
+        POP                 ; this iteration's result is discarded
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// The reverse: the first iteration discards, the second checks.
+#[test]
+fn an_earlier_iteration_discarding_its_result_is_unchecked() {
+    let r = report_asm(&format!("
+        PUSH0
+    top:
+        JUMPDEST
+        {CALL_ALL_GAS}
+        SWAP1
+        PUSH later
+        JUMPI
+        POP                 ; first iteration: discarded
+        PUSH1 0x01
+        PUSH top
+        JUMP
+    later:
+        JUMPDEST
+        ISZERO              ; second iteration: checked
+        PUSH fail
+        JUMPI
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Control: every iteration checking its result is checked.
+#[test]
+fn every_iteration_checking_its_result_is_checked() {
+    let r = report_asm(&format!("
+        PUSH0
+    top:
+        JUMPDEST
+        {CALL_ALL_GAS}
+        SWAP1
+        PUSH later
+        JUMPI
+        ISZERO
+        PUSH fail
+        JUMPI
+        PUSH1 0x01
+        PUSH top
+        JUMP
+    later:
+        JUMPDEST
+        ISZERO
+        PUSH fail
+        JUMPI
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: a failed creation (address 0) rolled back its constructor and any
+/// re-entry, but stayed an interaction, so a write on the failure branch was
+/// reported as reentrancy.
+#[test]
+fn write_after_a_failed_creation_is_not_reentrancy() {
+    let r = report_asm("
+        PUSH1 0x20
+        PUSH0
+        PUSH0
+        CREATE
+        ISZERO
+        PUSH failed
+        JUMPI
+        STOP
+    failed:
+        JUMPDEST
+        PUSH1 0x01
+        PUSH0
+        SSTORE              ; only when the creation failed
+        STOP
+    ");
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Control: a write after a successful creation still is.
+#[test]
+fn write_after_a_successful_creation_is_reentrancy() {
+    let r = report_asm("
+        PUSH1 0x20
+        PUSH0
+        PUSH0
+        CREATE
+        DUP1
+        ISZERO
+        PUSH failed
+        JUMPI
+        PUSH0
+        SSTORE              ; store the new address
+        STOP
+    failed:
+        JUMPDEST
+        PUSH0
+        PUSH0
+        REVERT
+    ");
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: CODECOPY pads with zeros past the end of the code, but a copied
+/// region running off the end was dropped, so its runtime — here CALLER;
+/// SELFDESTRUCT then padding — went unanalysed while coverage read complete.
+#[test]
+fn copy_past_the_end_of_the_code_is_analysed_padded() {
+    let r = report_asm("
+        PUSH1 0x04
+        PUSH runtime
+        PUSH0
+        CODECOPY            ; 2 bytes of code + 2 bytes of zero padding
+        PUSH1 0x04
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x33ff
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+    assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+}
+
+/// A padded region too long to rebuild is reported, not dropped.
+#[test]
+fn oversized_padded_copy_is_reported_unanalysed() {
+    let r = report_asm("
+        PUSH3 0x050000
+        PUSH runtime
+        PUSH0
+        CODECOPY
+        PUSH3 0x050000
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x33ff
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete);
+}
+
+/// Control: an earlier iteration's result still on the stack when the call
+/// runs again is not discarded yet — here both are checked after the loop.
+#[test]
+fn an_earlier_result_kept_on_the_stack_and_checked_later_is_checked() {
+    let r = report_asm(&format!("
+        PUSH0
+    top:
+        JUMPDEST
+        {CALL_ALL_GAS}
+        SWAP1
+        PUSH later
+        JUMPI
+        PUSH1 0x01          ; first iteration: keep the result on the stack
+        PUSH top
+        JUMP
+    later:
+        JUMPDEST            ; [ok1, ok2]
+        ISZERO
+        PUSH fail
+        JUMPI               ; check ok2
+        ISZERO
+        PUSH fail
+        JUMPI               ; check ok1
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}

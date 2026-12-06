@@ -298,8 +298,10 @@ def _parse_report(data: dict) -> HinsdaleReport:
         sload_count      = se["sload_count"],
         call_count       = se["call_count"],
         risk_score       = se["risk_score"],
-        dataflow_complete = se["dataflow_complete"],
-        unresolved_jumps  = se["unresolved_jumps"],
+        # Absent from hinsdale-cli builds that predate coverage reporting.
+        # Missing means unknown, so never "complete".
+        dataflow_complete = se.get("dataflow_complete", False),
+        unresolved_jumps  = se.get("unresolved_jumps"),
     )
 
     storage_slots = [

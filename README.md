@@ -170,7 +170,8 @@ addresses on the stack so internal-function returns resolve:
 - **Reentrancy** — a storage write that executes after a gas-forwarding
   `CALL`, `CALLCODE` or `DELEGATECALL` (delegated code can make calls of its
   own), or after `CREATE`/`CREATE2` (the new contract's constructor runs, and
-  can call back, before it returns), *on the same path*, reported only if that path commits or exploration
+  can call back, before it returns; a branch on its address being zero —
+  failed, rolled back — drops it like a failed call), *on the same path*, reported only if that path commits or exploration
   lost it — a path that reverts undoes the write. A branch on the call's
   success flag tells each side the outcome: where the call is known to have
   failed, its callee and any re-entry through it were rolled back, so writes
@@ -195,7 +196,8 @@ addresses on the stack so internal-function returns resolve:
   log, call argument or return. Transforming the flag (`iszero(ok)`,
   `ok == 1`) carries it along rather than counting as a check, so
   `CALL; ISZERO; POP` is unchecked. Tracked per path, so checking the flag on
-  one branch does not hide ignoring it on another. Paths that revert don't
+  one branch does not hide ignoring it on another — and per execution, so in
+  a loop one iteration's check does not excuse another's discard. Paths that revert don't
   count: the revert undoes the ignored failure.
 - **Calldata-controlled `DELEGATECALL`** — the target derives from calldata,
   directly or through memory (`MSTORE`/`MLOAD`, `CALLDATACOPY`). Memory is
@@ -205,9 +207,10 @@ addresses on the stack so internal-function returns resolve:
   deliberate, narrow gap.
 - **Creation bytecode is followed into the code it deploys.** A constructor
   copies its runtime out of its own code with `CODECOPY` and hands it back
-  with `RETURN` from the same memory — the offsets must agree when both are
-  constant; via-IR constructors copy to the free-memory pointer, so there
-  length alone decides. Returned bytes no single copy explains are not
+  with `RETURN` from the same memory, on the same path — the offsets must
+  agree when both are constant; via-IR constructors copy to the free-memory
+  pointer, so there length alone decides. A copy that runs past the end of
+  the code is zero-padded, as `CODECOPY` does, and analysed padded. Returned bytes no single copy explains are not
   reconstructed — a runtime assembled from several copies, or one built
   with `MSTORE` or fetched with `EXTCODECOPY` on a path that never reads
   calldata (init code never does; compiled runtimes always do before
@@ -394,8 +397,8 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (132)
-python3 python/test_hinsdale.py     # Python wrapper (10)
+cargo test                          # Rust: assembler, detectors, selectors (140)
+python3 python/test_hinsdale.py     # Python wrapper (11)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM
 ```

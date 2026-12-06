@@ -380,13 +380,19 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     for gap in &facts.unanalysed_deploys {
         let len = gap.len.map_or("a computed number of".into(), |l| l.to_string());
         let mem = gap.mem.map_or("a computed offset".into(), |m| format!("0x{m:x}"));
-        let why = if gap.chunked {
-            "that CODECOPY only partly fills (no single copy matches) — the returned code was \
-             assembled from several pieces"
-        } else {
-            "on a path that never reads calldata, as init code does, and no copy of this code \
-             explains it — if this is a constructor, the runtime was built in memory or fetched \
-             from elsewhere"
+        let why = match gap.reason {
+            dataflow::GapReason::Chunked =>
+                "that CODECOPY only partly fills (no single copy matches) — the returned code was \
+                 assembled from several pieces".to_string(),
+            dataflow::GapReason::NotCopied =>
+                "on a path that never reads calldata, as init code does, and no copy of this code \
+                 explains it — if this is a constructor, the runtime was built in memory or fetched \
+                 from elsewhere".to_string(),
+            dataflow::GapReason::Oversized => format!(
+                "copied from code offset 0x{:x}, running past the end of the code: too long to \
+                 rebuild with its zero padding (over {} bytes)",
+                gap.code_offset.unwrap_or(0), dataflow::MAX_DEPLOYED_LEN
+            ),
         };
         findings.push(finding(
             Severity::Info,
@@ -417,12 +423,17 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
                 dataflow_complete = false;
                 continue;
             }
-            let sub = analyze_at_depth(&crate::disasm::disassemble(&code[off..off + len]), depth + 1);
+            // CODECOPY pads with zeros past the end of the code; so does this.
+            let mut bytes = code[off.min(code.len())..(off + len).min(code.len())].to_vec();
+            let padded = bytes.len() < len;
+            bytes.resize(len, 0);
+            let sub = analyze_at_depth(&crate::disasm::disassemble(&bytes), depth + 1);
             for mut f in sub.findings {
                 f.offset = f.offset.map(|o| o + off);
                 f.description = format!(
-                    "{} [in the deployed runtime: {len} bytes at 0x{off:04x}]",
-                    f.description
+                    "{} [in the deployed runtime: {len} bytes at 0x{off:04x}{}]",
+                    f.description,
+                    if padded { ", zero-padded past the end of the code" } else { "" }
                 );
                 findings.push(f);
             }

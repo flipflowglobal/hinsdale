@@ -109,6 +109,12 @@ enum V {
     TransferGas(u64),
     Gas,
     Call(u32, Pol),
+    /// The address CREATE/CREATE2 `id` returned: zero exactly when the
+    /// creation failed and its constructor — with any re-entry it made — was
+    /// rolled back. Only ISZERO keeps the link (flipping the polarity);
+    /// anything else yields Unknown. Not a call's success flag: using it or
+    /// not is no "checked" question.
+    Created(u32, Pol),
     Calldata,
     Unknown,
 }
@@ -183,14 +189,30 @@ pub struct UnanalysedDeploy {
     /// Memory offset and length, where constant.
     pub mem: Option<usize>,
     pub len: Option<usize>,
-    /// Why it counts as possible deployed code:
-    /// true  — CODECOPY writes into it but no single copy matches it, e.g. a
-    ///         runtime copied in several chunks;
-    /// false — no copy explains it and the path never read calldata, so this
-    ///         is what init code looks like (a runtime built with MSTORE, or
-    ///         fetched with EXTCODECOPY / RETURNDATACOPY).
-    pub chunked: bool,
+    /// For `Oversized`: where the copied code region starts.
+    pub code_offset: Option<usize>,
+    pub reason: GapReason,
 }
+
+/// Why a RETURN counts as possible deployed code that was not analysed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GapReason {
+    /// CODECOPY writes into it but no single copy matches it, e.g. a runtime
+    /// copied in several chunks.
+    Chunked,
+    /// No copy explains it and the path never read calldata, which is what
+    /// init code looks like: a runtime built with MSTORE, or fetched with
+    /// EXTCODECOPY / RETURNDATACOPY.
+    NotCopied,
+    /// A single copy explains it, but it runs past the end of the code by
+    /// more than `MAX_DEPLOYED_LEN` allows reconstructing.
+    Oversized,
+}
+
+/// Longest deployed region reconstructed for analysis, zero padding
+/// included. Ten times EIP-170's 24 KiB limit: anything longer cannot be
+/// deployed on a chain we know of, and padding it would only cost memory.
+pub const MAX_DEPLOYED_LEN: usize = 0x40000;
 
 impl Facts {
     /// The call fact for the instruction at `index`. Facts are stored in
@@ -327,6 +349,10 @@ struct State {
     /// if constant, code offset, length). A RETURN is explained as deployed
     /// code only by a copy on its own path.
     copies:     Vec<(Option<u64>, u64, u64)>,
+    /// Calls executed again — a loop — whose earlier execution's flag was
+    /// never used and is gone from the stack: that execution's result was
+    /// discarded, whatever later iterations do with theirs.
+    orphaned:   Vec<u32>,
 }
 
 /// Distinct CODECOPYs remembered per path. Constructors make one; runtimes
@@ -348,6 +374,7 @@ impl State {
         self.pending.hash(&mut h);
         self.sticky.hash(&mut h);
         self.copies.hash(&mut h);
+        self.orphaned.hash(&mut h);
         h.finish()
     }
 
@@ -442,7 +469,7 @@ struct Interp<'a> {
     deploys:    FxHashSet<(u64, u64)>,
     /// RETURNs no copy on their own path explains that may be deployed code:
     /// (memory offset, length) where constant → CODECOPY partly fills it.
-    gaps:       FxHashMap<(Option<u64>, Option<u64>), bool>,
+    gaps:       FxHashMap<(Option<u64>, Option<u64>), GapReason>,
 }
 
 impl<'a> Interp<'a> {
@@ -453,6 +480,9 @@ impl<'a> Interp<'a> {
             if st.used.binary_search(id).is_err() {
                 self.calls[*id as usize].discarded = true;
             }
+        }
+        for id in &st.orphaned {
+            self.calls[*id as usize].discarded = true;
         }
         self.commit_pending(st);
     }
@@ -498,7 +528,9 @@ impl<'a> Interp<'a> {
             _ => false,
         };
         if chunked || !st.read_calldata {
-            *self.gaps.entry((mem, len)).or_default() |= chunked;
+            let reason = if chunked { GapReason::Chunked } else { GapReason::NotCopied };
+            let slot = self.gaps.entry((mem, len)).or_insert(reason);
+            *slot = (*slot).min(reason);          // Chunked is the more specific
         }
     }
 
@@ -525,7 +557,7 @@ impl<'a> Interp<'a> {
             pc: 0, stack: Vec::new(), interactions: Vec::new(), pre_slots: Vec::new(),
             sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
             mem_tainted: false, read_calldata: false, pending: Vec::new(),
-            sticky: Vec::new(), copies: Vec::new(),
+            sticky: Vec::new(), copies: Vec::new(), orphaned: Vec::new(),
         }];
         let mut steps = 0usize;
 
@@ -604,6 +636,11 @@ impl<'a> Interp<'a> {
                     }
 
                     // ── comparisons: result is 0 or 1 ───────────────────
+                    0x15 if matches!(st.stack.last(), Some(V::Created(..))) => {
+                        if let Some(V::Created(id, pol)) = st.stack.pop() {
+                            st.stack.push(V::Created(id, pol.flip()));    // ISZERO
+                        }
+                    }
                     0x10..=0x15 => {
                         let k = lookup(op).stack_in as usize;
                         let args: Vec<V> = (0..k).map(|_| st.pop()).collect();
@@ -752,6 +789,21 @@ impl<'a> Interp<'a> {
                             }
                             insert_sorted(&mut st.interactions, id);
                         }
+                        // Executed again (a loop): ids are per instruction,
+                        // so `used` still holds the earlier iteration's use.
+                        // This execution's flag starts unused. If the earlier
+                        // one was never used and its flag is gone from the
+                        // stack, it was discarded — later iterations checking
+                        // theirs do not excuse it. (A flag still on the stack
+                        // may yet be used; ids alias it with this one.)
+                        if st.executed.binary_search(&id).is_ok() {
+                            let still_held = st.stack.iter()
+                                .any(|v| matches!(v, V::Call(c, _) if *c == id));
+                            if st.used.binary_search(&id).is_err() && !still_held {
+                                insert_sorted(&mut st.orphaned, id);
+                            }
+                            st.used.retain(|c| *c != id);
+                        }
                         insert_sorted(&mut st.executed, id);
                         st.stack.push(V::Call(id, Pol::Pos));
                     }
@@ -782,8 +834,8 @@ impl<'a> Interp<'a> {
                         // Branching on a success flag tells each side the
                         // outcome: the jump is taken when cond is nonzero.
                         let (failed_if_taken, failed_if_fall) = match cond {
-                            V::Call(id, Pol::Pos) => (None, Some(id)),
-                            V::Call(id, Pol::Neg) => (Some(id), None),
+                            V::Call(id, Pol::Pos) | V::Created(id, Pol::Pos) => (None, Some(id)),
+                            V::Call(id, Pol::Neg) | V::Created(id, Pol::Neg) => (Some(id), None),
                             _ => (None, None),
                         };
 
@@ -906,7 +958,7 @@ impl<'a> Interp<'a> {
                             insert_sorted(&mut st.sticky, id);
                         }
                         insert_sorted(&mut st.interactions, id);
-                        st.stack.push(V::Unknown);
+                        st.stack.push(V::Created(id, Pol::Pos));
                     }
 
                     // ── everything else: generic effect ─────────────────
@@ -1015,23 +1067,35 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     // Deployed code: regions some path copied and then returned (see
     // `record_return`), provided they lie within the code and were never
     // themselves executed here.
-    let mut deployed: Vec<(usize, usize)> = it.deploys.iter()
-        .map(|(off, len)| (*off as usize, *len as usize))
-        .filter(|(off, len)| off.checked_add(*len).is_some_and(|end| end <= code.len()))
-        .filter(|(off, len)| {
-            dis.instructions.iter().zip(&it.reached)
-                .all(|(ins, r)| !*r || ins.offset < *off || ins.offset >= off + len)
-        })
-        .collect();
+    //
+    // CODECOPY pads with zeros past the end of the code, so a region that
+    // runs off the end deploys its bytes followed by zeros; the security pass
+    // analyses it padded. Only a region too long to pad is reported instead.
+    let mut unanalysed_deploys: Vec<UnanalysedDeploy> = Vec::new();
+    let mut deployed: Vec<(usize, usize)> = Vec::new();
+    for &(off, len) in &it.deploys {
+        let (off, len) = (off as usize, len as usize);
+        let end = off.saturating_add(len);
+        if end > code.len() && len > MAX_DEPLOYED_LEN {
+            unanalysed_deploys.push(UnanalysedDeploy {
+                mem: None, len: Some(len), code_offset: Some(off), reason: GapReason::Oversized,
+            });
+            continue;
+        }
+        let executed_here = dis.instructions.iter().zip(&it.reached)
+            .any(|(ins, r)| *r && ins.offset >= off && ins.offset < end);
+        if !executed_here {
+            deployed.push((off, len));
+        }
+    }
     deployed.sort_unstable();
 
-    let mut unanalysed_deploys: Vec<UnanalysedDeploy> = it.gaps.iter()
-        .map(|(&(mem, len), &chunked)| UnanalysedDeploy {
-            mem: mem.map(|m| m as usize),
-            len: len.map(|l| l as usize),
-            chunked,
-        })
-        .collect();
+    unanalysed_deploys.extend(it.gaps.iter().map(|(&(mem, len), &reason)| UnanalysedDeploy {
+        mem: mem.map(|m| m as usize),
+        len: len.map(|l| l as usize),
+        code_offset: None,
+        reason,
+    }));
     unanalysed_deploys.sort_unstable();
 
     Facts {
@@ -1061,11 +1125,11 @@ mod tests {
             pc: 0, stack: Vec::new(), interactions: Vec::new(), pre_slots: Vec::new(),
             sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
             mem_tainted: false, read_calldata: false, pending: Vec::new(),
-            sticky: Vec::new(), copies: Vec::new(),
+            sticky: Vec::new(), copies: Vec::new(), orphaned: Vec::new(),
         };
         let State {
             pc: _, stack: _, interactions: _, pre_slots: _, sloaded: _, executed: _, used: _,
-            mem_tainted: _, read_calldata: _, pending: _, sticky: _, copies: _,
+            mem_tainted: _, read_calldata: _, pending: _, sticky: _, copies: _, orphaned: _,
         } = &base;
 
         let variants: Vec<(&str, fn(&mut State))> = vec![
@@ -1080,6 +1144,7 @@ mod tests {
             ("pending",       |s| s.pending.push((0, 0))),
             ("sticky",        |s| s.sticky.push(0)),
             ("copies",        |s| s.copies.push((None, 0, 0))),
+            ("orphaned",      |s| s.orphaned.push(0)),
         ];
         for (name, change) in variants {
             let mut s = base.clone();
