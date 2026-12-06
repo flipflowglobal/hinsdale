@@ -81,7 +81,7 @@ enum Item {
     /// A PUSH whose immediate is a label address. `width` grows during layout.
     LabelPush { label: String, width: u8, line: usize },
     /// A label definition — occupies no space.
-    Label { name: String, line: usize },
+    Label { name: String },
 }
 
 impl Item {
@@ -218,7 +218,7 @@ fn parse(src: &str) -> Result<Vec<Item>, Vec<AsmError>> {
             if !seen.insert(name.to_string()) {
                 errors.push(err(line, format!("duplicate label `{name}`")));
             }
-            items.push(Item::Label { name: name.to_string(), line });
+            items.push(Item::Label { name: name.to_string() });
             rest = tail[1..].trim();
         }
 

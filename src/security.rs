@@ -246,11 +246,14 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     // reentrancy guard (a constant slot written before the call and again
     // after it), and calls limited to the 2300-gas stipend, which cannot
     // re-enter far enough to write storage.
+    // Facts arrive sorted by (SSTORE offset, call offset), so each write's
+    // calls are one contiguous run. Grouping by searching the groups built so
+    // far was quadratic in the number of writes.
     let mut by_sstore: Vec<(usize, Vec<usize>)> = Vec::new();
     for r in &facts.reentrancy {
-        match by_sstore.iter_mut().find(|(s, _)| *s == r.sstore_offset) {
-            Some((_, calls)) => calls.push(r.call_offset),
-            None => by_sstore.push((r.sstore_offset, vec![r.call_offset])),
+        match by_sstore.last_mut() {
+            Some((s, calls)) if *s == r.sstore_offset => calls.push(r.call_offset),
+            _ => by_sstore.push((r.sstore_offset, vec![r.call_offset])),
         }
     }
     for (sstore, calls) in by_sstore {
@@ -271,8 +274,9 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     // ── Unchecked return value ───────────────────────────────────────────
     //
     // Flagged when some complete path executes the call and ends successfully
-    // without its success flag ever feeding a branch, a comparison, a store
-    // or a return. Per path: checking the flag on one branch does not excuse
+    // without its success flag ever reaching a branch, a store or a return
+    // in a form that still tells success from failure (`ok | 1` does not).
+    // Per path: checking the flag on one branch does not excuse
     // ignoring it on another. Reverting paths and paths exploration lost are
     // not counted — the first is harmless, the second unknown.
     for c in &facts.calls {

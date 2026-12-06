@@ -60,13 +60,44 @@ enum Pol {
     Pos,
     /// nonzero ⇔ the call failed (`iszero(ok)`)
     Neg,
-    /// some other function of the flag
+    /// some other function of the flag; it may or may not distinguish the
+    /// outcomes, so reaching a sink still counts as handling the result —
+    /// guessing "no" would flag unusual but valid checks
     Any,
+    /// a constant: the same value whether the call succeeded or failed
+    /// (`ok | 1`, `ok * 0`). Branching on it, or storing it, examines nothing.
+    Lost,
 }
 
 impl Pol {
     fn flip(self) -> Pol {
-        match self { Pol::Pos => Pol::Neg, Pol::Neg => Pol::Pos, Pol::Any => Pol::Any }
+        match self {
+            Pol::Pos => Pol::Neg,
+            Pol::Neg => Pol::Pos,
+            other => other,
+        }
+    }
+
+    /// What `op` with one constant operand `c` does to a 0/1 success flag.
+    /// Unary ops pass `c = None`.
+    fn through(self, op: u8, c: Option<u64>) -> Pol {
+        match (op, c) {
+            (0x15, _)                        => self.flip(),  // ISZERO
+            (0x19, _)                        => Pol::Lost,    // NOT: ~0, ~1 both nonzero
+            (0x14, Some(1))                  => self,         // ok == 1
+            (0x14, Some(0))                  => self.flip(),  // ok == 0
+            (0x14, Some(_))                  => Pol::Lost,    // ok == c>1: always 0
+            (0x01 | 0x17 | 0x18, Some(0))    => self,         // + 0, | 0, ^ 0
+            (0x01 | 0x17, Some(_))           => Pol::Lost,    // + c, | c (c ≠ 0): always nonzero
+            (0x18, Some(1))                  => self.flip(),  // ^ 1
+            (0x18, Some(_))                  => Pol::Lost,    // ^ c (c > 1): always nonzero
+            (0x02, Some(0))                  => Pol::Lost,    // * 0
+            (0x02, Some(_))                  => self,         // * c: 0 or c
+            (0x16, Some(c)) if c & 1 == 1    => self,         // & odd: keeps bit 0
+            (0x16, Some(_))                  => Pol::Lost,    // & even: always 0
+            _ if self == Pol::Lost           => Pol::Lost,
+            _                                => Pol::Any,
+        }
     }
 }
 
@@ -287,8 +318,12 @@ impl State {
     /// argument, a return. If it carries a call's success flag, that call's
     /// result was used on this path.
     fn consume(&mut self, v: V) {
-        if let V::Call(id, _) = v {
-            insert_sorted(&mut self.used, id);
+        if let V::Call(id, pol) = v {
+            // A constant derived from the flag carries no outcome: branching
+            // on `ok | 1` or storing `ok * 0` examines nothing.
+            if pol != Pol::Lost {
+                insert_sorted(&mut self.used, id);
+            }
         }
     }
 
@@ -314,8 +349,11 @@ impl State {
     /// used when it reaches a sink, so `CALL; ISZERO; POP` is unchecked.
     fn pure(&mut self, op: u8, args: &[V], otherwise: V) -> V {
         match self.call_in(args) {
-            Some(V::Call(id, pol)) if op == 0x15 => V::Call(id, pol.flip()),   // ISZERO
-            Some(V::Call(id, _))                 => V::Call(id, Pol::Any),
+            Some(V::Call(id, pol)) => {
+                let c = args.iter().find_map(|v| match v { V::Const(c) => Some(*c), _ => None });
+                let c = if args.len() == 1 { None } else { c };
+                V::Call(id, pol.through(op, c))
+            }
             _ => otherwise,
         }
     }
@@ -493,8 +531,8 @@ impl<'a> Interp<'a> {
                     0x02 | 0x16 => {
                         let a = st.pop();
                         let b = st.pop();
-                        let out = if let Some(V::Call(id, _)) = st.call_in(&[a, b]) {
-                            V::Call(id, Pol::Any)
+                        let out = if let Some(V::Call(..)) = st.call_in(&[a, b]) {
+                            st.pure(op, &[a, b], V::Unknown)
                         } else if a == V::Calldata || b == V::Calldata {
                             V::Calldata
                         } else if op == 0x02 {

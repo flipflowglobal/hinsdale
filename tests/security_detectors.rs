@@ -1103,3 +1103,95 @@ fn codecopy_to_unrelated_memory_does_not_flag_a_return() {
     assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
     assert!(r.dataflow_complete);
 }
+
+/// Codex: any transformed flag reaching a branch counted as a check, so
+/// `if (ok | 1)` passed. `ok | 1` is 1 whether the call succeeded or not;
+/// branching on it examines nothing.
+#[test]
+fn branching_on_a_constant_derived_from_the_flag_is_unchecked() {
+    for (name, transform) in [
+        ("ok | 1", "PUSH1 0x01\nOR"),
+        ("ok + 5", "PUSH1 0x05\nADD"),
+        ("ok * 0", "PUSH0\nMUL"),
+        ("ok & 2", "PUSH1 0x02\nAND"),
+        ("ok ^ 2", "PUSH1 0x02\nXOR"),
+        ("ok == 7", "PUSH1 0x07\nEQ"),
+        ("~ok", "NOT"),
+        ("iszero(ok | 1)", "PUSH1 0x01\nOR\nISZERO"),
+        ("(ok | 1) - 2", "PUSH1 0x01\nOR\nPUSH1 0x02\nSWAP1\nSUB"),
+    ] {
+        let r = report_asm(&format!("
+            {CALL_ALL_GAS}
+            {transform}
+            PUSH fail
+            JUMPI
+            STOP
+            {FAIL_BLOCK}
+        "));
+        assert!(has(&r, "UNCHECKED_CALL"), "{name}: got {:?}", patterns(&r));
+    }
+}
+
+/// Storing or returning such a constant hands nobody the outcome either.
+#[test]
+fn storing_a_constant_derived_from_the_flag_is_unchecked() {
+    let r = report_asm(&format!("{CALL_ALL_GAS}\nPUSH1 0x01\nOR\nPUSH0\nSSTORE\nSTOP"));
+    assert!(has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Controls: transformations that keep the outcome still count as checks.
+#[test]
+fn outcome_preserving_transforms_are_checked() {
+    for (name, transform) in [
+        ("ok == 1", "PUSH1 0x01\nEQ\nISZERO"),
+        ("ok == 0", "PUSH0\nEQ"),
+        ("ok & 1", "PUSH1 0x01\nAND\nISZERO"),
+        ("ok ^ 1", "PUSH1 0x01\nXOR"),
+        ("ok | 0", "PUSH0\nOR\nISZERO"),
+        ("ok * 3", "PUSH1 0x03\nMUL\nISZERO"),
+        ("ok + 0", "PUSH0\nADD\nISZERO"),
+    ] {
+        let r = report_asm(&format!("
+            {CALL_ALL_GAS}
+            {transform}
+            PUSH fail
+            JUMPI
+            STOP
+            {FAIL_BLOCK}
+        "));
+        assert!(!has(&r, "UNCHECKED_CALL"), "{name}: got {:?}", patterns(&r));
+    }
+}
+
+/// Control: an unrecognised transformation still counts as a check — the
+/// detector must not guess that unusual but valid code ignores the result.
+#[test]
+fn unrecognised_transform_is_still_checked() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        CALLVALUE
+        ADD                 ; ok + msg.value: not a constant
+        ISZERO
+        PUSH fail
+        JUMPI
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: reentrancy findings were grouped by searching the groups built so
+/// far, quadratic in the number of written slots. Every write after the call
+/// must still get exactly one finding.
+#[test]
+fn many_writes_after_a_call_each_get_one_finding() {
+    let mut code = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5a, 0xf1, 0x50]; // CALL(gas); POP
+    const WRITES: usize = 20_000;
+    for _ in 0..WRITES {
+        code.extend_from_slice(&[0x5f, 0x5f, 0x55]); // SSTORE(0, 0)
+    }
+    code.push(0x00);
+    let r = analyze_security(&disassemble(&code));
+    let reports: Vec<_> = r.findings.iter().filter(|f| f.pattern == "SSTORE_AFTER_CALL").collect();
+    assert_eq!(reports.len(), WRITES);
+}
