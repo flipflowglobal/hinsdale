@@ -256,13 +256,24 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
             _ => by_sstore.push((r.sstore_offset, vec![r.call_offset])),
         }
     }
+    // CREATE/CREATE2 count too: they run the new contract's init code, which
+    // can call back in before they return.
+    let creates: Vec<usize> = facts.calls.iter()
+        .filter(|c| dataflow::is_create(c.opcode))
+        .map(|c| c.offset)
+        .collect();
     for (sstore, calls) in by_sstore {
         let list = calls.iter().map(|c| format!("0x{c:04x}")).collect::<Vec<_>>().join(", ");
+        let what = if calls.iter().any(|c| creates.contains(c)) {
+            "external call or contract creation"
+        } else {
+            "external call"
+        };
         findings.push(finding(
             Severity::High,
             "Potential reentrancy: SSTORE after CALL",
             &format!(
-                "Storage write at 0x{sstore:04x} executes after the external call at {list} on the same \
+                "Storage write at 0x{sstore:04x} executes after the {what} at {list} on the same \
                  path, with enough gas forwarded to re-enter — state is updated after control has left \
                  the contract (violates checks-effects-interactions)"
             ),
@@ -310,7 +321,10 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     if !unreached.is_empty() || !facts.complete || facts.unresolved_jumps > 0 {
         let mut why = Vec::new();
         if !unreached.is_empty() {
-            why.push(format!("{} external call(s) never reached by path exploration", unreached.len()));
+            why.push(format!(
+                "{} external call(s) or contract creation(s) never reached by path exploration",
+                unreached.len()
+            ));
         }
         if !facts.complete {
             why.push("exploration stopped at its state or step budget".to_string());

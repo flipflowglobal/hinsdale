@@ -1321,3 +1321,103 @@ fn same_length_copy_elsewhere_does_not_explain_a_return() {
     ");
     assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
 }
+
+// ── Regressions from the tenth Codex review ───────────────────────────────
+
+/// Codex: CREATE and CREATE2 run the new contract's init code, which can
+/// call back in before they return, but were not interactions — a write
+/// after them was never reported.
+#[test]
+fn write_after_contract_creation_is_reentrancy() {
+    for (name, create) in [("CREATE", "PUSH1 0x20\nPUSH0\nPUSH0\nCREATE"),
+                           ("CREATE2", "PUSH0\nPUSH1 0x20\nPUSH0\nPUSH0\nCREATE2")] {
+        let r = report_asm(&format!("
+            PUSH0
+            CALLDATALOAD        ; init code from the caller
+            PUSH0
+            MSTORE
+            {create}
+            PUSH0
+            SSTORE              ; record the new address
+            STOP
+        "));
+        assert!(has(&r, "SSTORE_AFTER_CALL"), "{name}: got {:?}", patterns(&r));
+        let f = r.findings.iter().find(|f| f.pattern == "SSTORE_AFTER_CALL").unwrap();
+        assert!(f.description.contains("contract creation"), "{}", f.description);
+    }
+}
+
+/// Control: a write before the creation is not reentrancy, and the created
+/// address is not a success flag to be "checked".
+#[test]
+fn write_before_contract_creation_is_not_reentrancy() {
+    let r = report_asm("
+        PUSH1 0x01
+        PUSH0
+        SSTORE
+        PUSH1 0x20
+        PUSH0
+        PUSH0
+        CREATE
+        POP
+        STOP
+    ");
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: call ids are per instruction, so in a loop a later iteration's
+/// failure erased the earlier, successful iteration's interaction and the
+/// write after it. Here iteration 1 succeeds and writes; iteration 2 fails
+/// and the loop exits, committing.
+#[test]
+fn a_later_failed_iteration_does_not_erase_an_earlier_successful_one() {
+    let r = report_asm(&format!("
+    top:
+        JUMPDEST
+        {CALL_ALL_GAS}
+        ISZERO
+        PUSH done
+        JUMPI               ; this iteration's call failed → exit
+        PUSH1 0x01
+        PUSH0
+        SSTORE              ; write after a successful call
+        PUSH top
+        JUMP
+    done:
+        JUMPDEST
+        STOP
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: copies and returns were matched across all paths, so a copy on
+/// one constructor path explained a same-sized, MSTORE-built return on
+/// another, and the latter went unreported.
+#[test]
+fn a_copy_on_one_path_does_not_explain_a_return_on_another() {
+    let r = report_asm("
+        CALLVALUE
+        PUSH built
+        JUMPI
+        PUSH1 0x02
+        PUSH runtime
+        PUSH0
+        CODECOPY            ; path A: copy a harmless runtime
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    built:
+        JUMPDEST
+        PUSH32 0x33ff000000000000000000000000000000000000000000000000000000000000
+        PUSH0
+        MSTORE              ; path B: build CALLER; SELFDESTRUCT
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x0000
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete);
+}

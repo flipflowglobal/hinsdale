@@ -481,3 +481,31 @@ fn wide_immediates_decode_when_the_value_fits() {
     let edge = disassemble(&hex::decode(format!("73{}{}", "00".repeat(12), "ff".repeat(8))).unwrap());
     assert_eq!(edge.instructions[0].imm_u256, Some(u64::MAX));
 }
+
+// ── Explicit PUSH widths on labels (tenth Codex review) ───────────────────
+
+/// `PUSH1 label` names its width, like `PUSH1 0x1234`. A target past 0xff
+/// used to be silently promoted to PUSH2, shifting all later code.
+#[test]
+fn explicit_push_width_is_not_widened_for_a_label() {
+    let src = format!("PUSH1 far\nJUMP\n.byte 0x{}\nfar:\nJUMPDEST\nSTOP", "00".repeat(300));
+    let errs = assemble(&src).unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    let msg = errs[0].to_string();
+    assert!(msg.contains("too wide for PUSH1") && msg.contains("0x12f"), "{msg}");
+}
+
+/// Control: an explicit width the target fits is kept exactly — wider than
+/// needed included, as round-tripped bytecode requires.
+#[test]
+fn explicit_push_width_is_kept_when_the_target_fits() {
+    assert_eq!(asm("PUSH2 target\nJUMP\ntarget:\nJUMPDEST"), vec![0x61, 0x00, 0x04, 0x56, 0x5b]);
+}
+
+/// Control: a bare PUSH still grows to fit.
+#[test]
+fn bare_push_label_still_grows() {
+    let src = format!("PUSH far\nJUMP\n.byte 0x{}\nfar:\nJUMPDEST\nSTOP", "00".repeat(300));
+    let out = asm(&src);
+    assert_eq!(&out[..3], &[0x61, 0x01, 0x30]);
+}

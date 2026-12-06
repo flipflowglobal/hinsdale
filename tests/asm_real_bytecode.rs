@@ -91,3 +91,31 @@ fn disassembly_accounts_for_every_byte() {
             "disassembly of {} bytes accounted for {accounted}", code.len());
     }
 }
+
+/// Codex: `--to-asm` output for a constant JUMPI that is never taken (its
+/// target is not a JUMPDEST) could not be reassembled by the CLI, which only
+/// ran the checked assembler. `--unchecked` round-trips it; the checked
+/// default still refuses, and says how to proceed.
+#[test]
+fn cli_round_trips_disassembly_with_unchecked() {
+    use std::process::Command;
+    let cli = env!("CARGO_BIN_EXE_hinsdale-cli");
+    let hex_in = "60006005570000";          // PUSH1 0; PUSH1 5; JUMPI; STOP; STOP
+
+    let out = Command::new(cli).args(["--to-asm", hex_in]).output().unwrap();
+    assert!(out.status.success());
+    let dir = std::env::temp_dir().join(format!("hinsdale-rt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rt.evm");
+    std::fs::write(&path, &out.stdout).unwrap();
+
+    let checked = Command::new(cli).arg("--asm").arg(&path).output().unwrap();
+    assert!(!checked.status.success());
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("--unchecked"));
+
+    let unchecked = Command::new(cli).arg("--asm").arg(&path).arg("--unchecked").output().unwrap();
+    assert!(unchecked.status.success(), "{}", String::from_utf8_lossy(&unchecked.stderr));
+    let first = String::from_utf8_lossy(&unchecked.stdout).lines().next().unwrap_or("").to_string();
+    assert_eq!(first.trim(), hex_in);
+    std::fs::remove_dir_all(&dir).ok();
+}

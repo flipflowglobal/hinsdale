@@ -213,6 +213,11 @@ fn is_external_call(op: u8) -> bool {
     matches!(op, 0xf1 | 0xf2 | 0xf4 | 0xfa)
 }
 
+/// CREATE, CREATE2: run the new contract's init code before returning.
+pub fn is_create(op: u8) -> bool {
+    matches!(op, 0xf0 | 0xf5)
+}
+
 /// Rebuild the raw bytes from a disassembly. Exact, because the disassembler
 /// accounts for every input byte — including partial PUSH immediates.
 pub(crate) fn reconstruct(dis: &Disassembly) -> Vec<u8> {
@@ -313,7 +318,21 @@ struct State {
     /// Storage writes after a call on this path: (call id, SSTORE offset).
     /// Reported only if the path commits; a revert undoes them.
     pending:    Vec<(u32, usize)>,
+    /// Calls executed again — a loop — while an earlier execution was still
+    /// a live interaction. Ids are per instruction, so a later iteration's
+    /// failure cannot tell its own writes from the earlier, successful
+    /// iteration's; for these ids, failure rolls nothing back.
+    sticky:     Vec<u32>,
+    /// CODECOPYs of a constant code region on this path: (memory destination
+    /// if constant, code offset, length). A RETURN is explained as deployed
+    /// code only by a copy on its own path.
+    copies:     Vec<(Option<u64>, u64, u64)>,
 }
+
+/// Distinct CODECOPYs remembered per path. Constructors make one; runtimes
+/// rarely make any. Beyond this, further copies are not remembered, and a
+/// return they would have explained is reported as unanalysed instead.
+const MAX_COPIES_PER_PATH: usize = 16;
 
 impl State {
     fn fingerprint(&self) -> u64 {
@@ -327,6 +346,8 @@ impl State {
         self.mem_tainted.hash(&mut h);
         self.read_calldata.hash(&mut h);
         self.pending.hash(&mut h);
+        self.sticky.hash(&mut h);
+        self.copies.hash(&mut h);
         h.finish()
     }
 
@@ -382,6 +403,9 @@ impl State {
     /// re-entry through it, was rolled back. It is no longer an interaction,
     /// and writes already attributed to it are not reentrancy.
     fn call_failed(&mut self, id: u32) {
+        if self.sticky.binary_search(&id).is_ok() {
+            return;     // an earlier execution of this call may have succeeded
+        }
         self.interactions.retain(|c| *c != id);
         self.pending.retain(|(c, _)| *c != id);
     }
@@ -413,13 +437,12 @@ struct Interp<'a> {
     reached:    Vec<bool>,
     unresolved: usize,
     complete:   bool,
-    /// CODECOPY regions with constant offset and length, and the constant
-    /// lengths RETURN hands back — matched up to find deployed code.
-    /// (memory destination if constant, code offset, length)
-    codecopies: FxHashSet<(Option<u64>, u64, u64)>,
-    /// (memory offset if constant, length if constant, path read calldata)
-    /// for every RETURN that is not known to be empty.
-    returns:    FxHashSet<(Option<u64>, Option<u64>, bool)>,
+    /// Code regions (offset, length) some path copied with CODECOPY and then
+    /// handed back with RETURN.
+    deploys:    FxHashSet<(u64, u64)>,
+    /// RETURNs no copy on their own path explains that may be deployed code:
+    /// (memory offset, length) where constant → CODECOPY partly fills it.
+    gaps:       FxHashMap<(Option<u64>, Option<u64>), bool>,
 }
 
 impl<'a> Interp<'a> {
@@ -440,6 +463,43 @@ impl<'a> Interp<'a> {
     /// unused call flags are not: their later use is equally unknown.)
     fn lose_path(&mut self, st: &State) {
         self.commit_pending(st);
+    }
+
+    /// A non-empty RETURN on this path. Deployed code is a constant region
+    /// copied out of this code and handed back from the same place in memory
+    /// — the constructor shape solc emits (and asm::wrap_deployer builds) —
+    /// by a copy on the *same* path: a copy on one constructor path says
+    /// nothing about what another path returns. Memory offsets must agree
+    /// when both are constant (a copy to 0 and a RETURN from 0x100 deploy
+    /// different bytes); when either is not, as with via-IR constructors,
+    /// which copy to the free-memory pointer, lengths alone decide.
+    ///
+    /// A return no copy on its path explains may still hand back code this
+    /// analysis never saw. It is recorded as a gap when a copy on the path
+    /// partly fills it (code assembled from chunks), or when the path never
+    /// read calldata — the shape of init code, whose runtime may have been
+    /// built with MSTORE or fetched from elsewhere. (A runtime that returns
+    /// without reading calldata is recorded too: unusual, and only costs an
+    /// Info finding.)
+    fn record_return(&mut self, st: &State, mem: V, len: V) {
+        let konst = |v: V| match v { V::Const(c) => Some(c), _ => None };
+        let (mem, len) = (konst(mem), konst(len));
+        let copy = len.and_then(|l| st.copies.iter().find(|(d, _, cl)| {
+            *cl == l && match (*d, mem) { (Some(a), Some(b)) => a == b, _ => true }
+        }));
+        if let Some(&(_, off, l)) = copy {
+            self.deploys.insert((off, l));
+            return;
+        }
+        let chunked = match (mem, len) {
+            (Some(m), Some(l)) => st.copies.iter().any(|(d, _, cl)| {
+                d.is_some_and(|d| d < m.saturating_add(l) && m < d.saturating_add(*cl))
+            }),
+            _ => false,
+        };
+        if chunked || !st.read_calldata {
+            *self.gaps.entry((mem, len)).or_default() |= chunked;
+        }
     }
 
     fn commit_pending(&mut self, st: &State) {
@@ -465,6 +525,7 @@ impl<'a> Interp<'a> {
             pc: 0, stack: Vec::new(), interactions: Vec::new(), pre_slots: Vec::new(),
             sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
             mem_tainted: false, read_calldata: false, pending: Vec::new(),
+            sticky: Vec::new(), copies: Vec::new(),
         }];
         let mut steps = 0usize;
 
@@ -686,6 +747,9 @@ impl<'a> Interp<'a> {
                         // can re-enter only read-only, so it cannot act on the
                         // stale state by writing.
                         if matches!(op, 0xf1 | 0xf2 | 0xf4) && !stipend {
+                            if st.interactions.binary_search(&id).is_ok() {
+                                insert_sorted(&mut st.sticky, id);
+                            }
                             insert_sorted(&mut st.interactions, id);
                         }
                         insert_sorted(&mut st.executed, id);
@@ -758,8 +822,7 @@ impl<'a> Interp<'a> {
                             st.consume(*v);
                         }
                         if op == 0xf3 && args[1] != V::Const(0) {   // RETURN(offset, length)
-                            let konst = |v: V| match v { V::Const(c) => Some(c), _ => None };
-                            self.returns.insert((konst(args[0]), konst(args[1]), st.read_calldata));
+                            self.record_return(&st, args[0], args[1]);
                         }
                         // STOP, RETURN and SELFDESTRUCT commit the path's
                         // effects; REVERT and invalid opcodes roll them back.
@@ -796,7 +859,9 @@ impl<'a> Interp<'a> {
                         }
                         if let (V::Const(o), V::Const(l)) = (src, len) {
                             let mem = match dest { V::Const(m) => Some(m), _ => None };
-                            self.codecopies.insert((mem, o, l));
+                            if st.copies.len() < MAX_COPIES_PER_PATH {
+                                insert_sorted(&mut st.copies, (mem, o, l));
+                            }
                         }
                     }
                     0x37 => {                                       // CALLDATACOPY
@@ -819,6 +884,29 @@ impl<'a> Interp<'a> {
                             V::Unknown
                         };
                         st.stack.push(out);
+                    }
+
+                    // ── contract creation: runs foreign code ────────────
+                    //
+                    // CREATE and CREATE2 execute the new contract's init
+                    // code, with all but 1/64 of the remaining gas, before
+                    // they return; that code can call back into this one.
+                    // So, like a call, it is an interaction. Its result is an
+                    // address, not a success flag, so it is not tracked for
+                    // unchecked-return purposes.
+                    0xf0 | 0xf5 => {
+                        let id = self.call_id[&st.pc];
+                        let k = lookup(op).stack_in as usize;
+                        let args: Vec<V> = (0..k).map(|_| st.pop()).collect();
+                        for v in &args {
+                            st.consume(*v);
+                        }
+                        self.calls[id as usize].reached = true;
+                        if st.interactions.binary_search(&id).is_ok() {
+                            insert_sorted(&mut st.sticky, id);
+                        }
+                        insert_sorted(&mut st.interactions, id);
+                        st.stack.push(V::Unknown);
                     }
 
                     // ── everything else: generic effect ─────────────────
@@ -867,7 +955,7 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     let mut calls = Vec::new();
     for (i, ins) in dis.instructions.iter().enumerate() {
         index_of.insert(ins.offset, i);
-        if is_external_call(ins.opcode) {
+        if is_external_call(ins.opcode) || is_create(ins.opcode) {
             // u32: an input cannot hold 2^32 call opcodes, so every reachable
             // call has an id. (A u16 cap used to leave the 65,536th call
             // without one, and reaching it panicked — aborting the process
@@ -890,8 +978,8 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         reached: vec![false; n_ins],
         unresolved: 0,
         complete: true,
-        codecopies: FxHashSet::default(),
-        returns: FxHashSet::default(),
+        deploys: FxHashSet::default(),
+        gaps: FxHashMap::default(),
     };
     if n_ins > 0 {
         it.run();
@@ -924,23 +1012,11 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     let mut reentrancy: Vec<ReentrancyFact> = it.reentrancy.into_iter().collect();
     reentrancy.sort_by_key(|r| (r.sstore_offset, r.call_offset));
 
-    // Deployed code: a constant region copied out of this code and handed back
-    // by RETURN from the same place in memory, never itself executed here.
-    // That is the constructor shape solc emits (and asm::wrap_deployer
-    // builds). The memory offsets must agree when both are constant — a copy
-    // to 0 and a RETURN from 0x100 deploy different bytes. When either is not
-    // constant, as with solc's via-IR constructors, which copy to the
-    // free-memory pointer, lengths alone decide: requiring equality there
-    // would silently drop the runtime's findings.
-    let returned = |mem: Option<u64>, len: u64| it.returns.iter().any(|(rmem, rlen, _)| {
-        *rlen == Some(len) && match (mem, rmem) {
-            (Some(a), Some(b)) => a == *b,
-            _ => true,
-        }
-    });
-    let mut deployed: Vec<(usize, usize)> = it.codecopies.iter()
-        .filter(|(mem, _, len)| *len > 0 && returned(*mem, *len))
-        .map(|(_, off, len)| (*off as usize, *len as usize))
+    // Deployed code: regions some path copied and then returned (see
+    // `record_return`), provided they lie within the code and were never
+    // themselves executed here.
+    let mut deployed: Vec<(usize, usize)> = it.deploys.iter()
+        .map(|(off, len)| (*off as usize, *len as usize))
         .filter(|(off, len)| off.checked_add(*len).is_some_and(|end| end <= code.len()))
         .filter(|(off, len)| {
             dis.instructions.iter().zip(&it.reached)
@@ -948,42 +1024,15 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         })
         .collect();
     deployed.sort_unstable();
-    deployed.dedup();
 
-    // Returns that may hand back code this analysis never saw, because no
-    // single copy of a region of this code explains them:
-    //  - a constant interval CODECOPY only partly fills: code assembled from
-    //    several chunks;
-    //  - any return on a path that never read calldata: the shape of init
-    //    code, whose runtime may have been built with MSTORE or fetched
-    //    from elsewhere. A runtime that returns without reading calldata is
-    //    reported too — unusual, and only costs an Info finding.
-    // Their bytes are not reconstructed; say so rather than skip them.
-    let mut gaps: std::collections::BTreeMap<(Option<u64>, Option<u64>), bool> = Default::default();
-    for &(mem, len, read_calldata) in &it.returns {
-        let explained = len.is_some_and(|l| it.codecopies.iter().any(|(d, _, cl)| {
-            *cl == l && match (d, mem) { (Some(a), Some(b)) => *a == b, _ => true }
-        }));
-        if explained {
-            continue;
-        }
-        let chunked = match (mem, len) {
-            (Some(m), Some(l)) => it.codecopies.iter().any(|(d, _, cl)| {
-                d.is_some_and(|d| d < m.saturating_add(l) && m < d.saturating_add(*cl))
-            }),
-            _ => false,
-        };
-        if chunked || !read_calldata {
-            *gaps.entry((mem, len)).or_default() |= chunked;
-        }
-    }
-    let unanalysed_deploys: Vec<UnanalysedDeploy> = gaps.into_iter()
-        .map(|((mem, len), chunked)| UnanalysedDeploy {
+    let mut unanalysed_deploys: Vec<UnanalysedDeploy> = it.gaps.iter()
+        .map(|(&(mem, len), &chunked)| UnanalysedDeploy {
             mem: mem.map(|m| m as usize),
             len: len.map(|l| l as usize),
             chunked,
         })
         .collect();
+    unanalysed_deploys.sort_unstable();
 
     Facts {
         deployed,
@@ -994,5 +1043,48 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         reentrancy,
         unresolved_jumps: it.unresolved,
         complete: it.complete,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// States at one pc are merged by fingerprint, so a field that changes
+    /// what a path does later but is left out of it lets one path silently
+    /// stand in for another. Every field but `pc` (states are already keyed
+    /// by it) must move the fingerprint. The exhaustive destructuring makes
+    /// adding a field without listing it here a compile error.
+    #[test]
+    fn fingerprint_covers_every_field() {
+        let base = State {
+            pc: 0, stack: Vec::new(), interactions: Vec::new(), pre_slots: Vec::new(),
+            sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
+            mem_tainted: false, read_calldata: false, pending: Vec::new(),
+            sticky: Vec::new(), copies: Vec::new(),
+        };
+        let State {
+            pc: _, stack: _, interactions: _, pre_slots: _, sloaded: _, executed: _, used: _,
+            mem_tainted: _, read_calldata: _, pending: _, sticky: _, copies: _,
+        } = &base;
+
+        let variants: Vec<(&str, fn(&mut State))> = vec![
+            ("stack",         |s| s.stack.push(V::Unknown)),
+            ("interactions",  |s| s.interactions.push(0)),
+            ("pre_slots",     |s| s.pre_slots.push((0, 0))),
+            ("sloaded",       |s| s.sloaded.push(0)),
+            ("executed",      |s| s.executed.push(0)),
+            ("used",          |s| s.used.push(0)),
+            ("mem_tainted",   |s| s.mem_tainted = true),
+            ("read_calldata", |s| s.read_calldata = true),
+            ("pending",       |s| s.pending.push((0, 0))),
+            ("sticky",        |s| s.sticky.push(0)),
+            ("copies",        |s| s.copies.push((None, 0, 0))),
+        ];
+        for (name, change) in variants {
+            let mut s = base.clone();
+            change(&mut s);
+            assert_ne!(s.fingerprint(), base.fingerprint(), "`{name}` is not in the fingerprint");
+        }
     }
 }

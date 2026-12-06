@@ -169,11 +169,14 @@ addresses on the stack so internal-function returns resolve:
 
 - **Reentrancy** — a storage write that executes after a gas-forwarding
   `CALL`, `CALLCODE` or `DELEGATECALL` (delegated code can make calls of its
-  own) *on the same path*, reported only if that path commits or exploration
+  own), or after `CREATE`/`CREATE2` (the new contract's constructor runs, and
+  can call back, before it returns), *on the same path*, reported only if that path commits or exploration
   lost it — a path that reverts undoes the write. A branch on the call's
   success flag tells each side the outcome: where the call is known to have
   failed, its callee and any re-entry through it were rolled back, so writes
-  there are not reported. Other calls on the path still count. Not flagged: calls whose callee gets at
+  there are not reported. Other calls on the path still count, and so does an
+  earlier iteration of the same call in a loop: a later iteration failing
+  does not undo one that succeeded. Not flagged: calls whose callee gets at
   most 2300 gas, and the release of a proven
   reentrancy guard — a constant slot that was read, then set to a constant
   before the call, and set to a *different* constant after it. Anything else
@@ -281,6 +284,9 @@ hinsdale-cli --asm examples/minimal_proxy.evm --asm-labels
 # bytecode -> assembler source
 hinsdale-cli --to-asm 6080604052...
 hinsdale-cli --to-asm --annotate <hex>     # with offsets, for reading only
+
+# reassemble --to-asm output byte-for-byte
+hinsdale-cli --to-asm <hex> > c.evm && hinsdale-cli --asm c.evm --unchecked
 ```
 
 Assembly goes to stdout and the summary to stderr, so the hex pipes straight
@@ -294,6 +300,7 @@ loop:                       label; may sit on its own line or before an instr
 PUSH1 0x20                  explicit width, operand left-padded
 PUSH 0x20                   width inferred from the operand
 PUSH loop                   operand is a label, width settled during layout
+PUSH2 loop                  explicit width kept; an error if the label outgrows it
 JUMPI                       no operand
 .byte 0xfe                  raw bytes of any length
 ```
@@ -313,13 +320,19 @@ end of the code is written as `.byte`, which is how `--to-asm` emits it.
   shifts every later label, which can force another PUSH wider in turn, so
   widths are iterated until stable rather than assigned in one pass. Widths
   only grow and cap at 32, so it terminates; `--asm-labels` reports how many
-  passes it took.
+  passes it took. Only bare `PUSH label` is sized this way: `PUSH1 label`
+  names its width, like `PUSH1 0x20`, and a target that outgrows it is an
+  error rather than a silent `PUSH2` that shifts everything after it.
 - **Constant jump targets must be JUMPDESTs.** Every JUMP/JUMPI preceded by a
   constant PUSH is checked, using the same resolution rule as the CFG builder.
   The error names what is actually at the target:
   `JUMP at offset 0x0002 targets 0x0003, which is not a JUMPDEST — it is byte
   0x00 (STOP)`. Computed targets are not checked, because they are not
   statically known — a floor on soundness, not a completeness claim.
+  Disassembled real bytecode can legitimately break this rule (a branch that
+  is never taken, data that happens to precede a JUMP), so `--to-asm` output
+  is reassembled with `--unchecked`, which skips the check and reproduces the
+  input byte-for-byte.
 - **Deployable output.** `--deploy` refuses runtime over the EIP-170 size
   limit and runtime starting with `0xEF` (rejected at creation by EIP-3541),
   instead of emitting init code that would revert.
@@ -381,7 +394,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (123)
+cargo test                          # Rust: assembler, detectors, selectors (132)
 python3 python/test_hinsdale.py     # Python wrapper (10)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

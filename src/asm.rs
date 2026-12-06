@@ -78,8 +78,10 @@ impl Assembled {
 enum Item {
     /// Literal bytes: an opcode with its immediate already resolved, or `.byte`.
     Bytes(Vec<u8>),
-    /// A PUSH whose immediate is a label address. `width` grows during layout.
-    LabelPush { label: String, width: u8, line: usize },
+    /// A PUSH whose immediate is a label address. A bare `PUSH label` starts
+    /// at one byte and grows during layout; an explicit `PUSHn label` is
+    /// `fixed` at n bytes, and a target that does not fit is an error.
+    LabelPush { label: String, width: u8, fixed: bool, line: usize },
     /// A label definition — occupies no space.
     Label { name: String },
 }
@@ -266,7 +268,7 @@ fn parse(src: &str) -> Result<Vec<Item>, Vec<AsmError>> {
             match parse_operand(t, line) {
                 Err(e) => errors.push(e),
                 Ok(Operand::Label(name)) =>
-                    items.push(Item::LabelPush { label: name, width: 1, line }),
+                    items.push(Item::LabelPush { label: name, width: 1, fixed: false, line }),
                 Ok(Operand::Number(bytes)) => {
                     let w = bytes.len().max(1) as u8;
                     let mut out = vec![0x5f + w];        // PUSH1..PUSH32
@@ -315,7 +317,7 @@ fn parse(src: &str) -> Result<Vec<Item>, Vec<AsmError>> {
         match parse_operand(t, line) {
             Err(e) => errors.push(e),
             Ok(Operand::Label(name)) => {
-                items.push(Item::LabelPush { label: name, width: imm as u8, line });
+                items.push(Item::LabelPush { label: name, width: imm as u8, fixed: true, line });
             }
             Ok(Operand::Number(bytes)) => {
                 if bytes.len() > imm {
@@ -343,6 +345,12 @@ fn parse(src: &str) -> Result<Vec<Item>, Vec<AsmError>> {
 // over a byte boundary and force it wider too. So widths are iterated to a
 // fixed point. Widths only ever grow and are capped at 32, so this terminates;
 // in practice it settles in two or three passes.
+//
+// Only bare `PUSH label` is sized this way. `PUSH1 label` names its width,
+// as `PUSH1 0x1234` does; a target that outgrows it is an error, like the
+// too-wide number, rather than a silent PUSH2 that shifts all later code.
+// Offsets only grow from pass to pass, so a target that does not fit now
+// never will.
 
 fn layout(items: &mut [Item]) -> Result<(FxHashMap<String, usize>, usize), Vec<AsmError>> {
     let mut passes = 0usize;
@@ -364,13 +372,18 @@ fn layout(items: &mut [Item]) -> Result<(FxHashMap<String, usize>, usize), Vec<A
         let mut grew = false;
         let mut errors: Vec<AsmError> = Vec::new();
         for item in items.iter_mut() {
-            if let Item::LabelPush { label, width, line } = item {
+            if let Item::LabelPush { label, width, fixed, line } = item {
                 let Some(&target) = labels.get(label.as_str()) else {
                     errors.push(err(*line, format!("undefined label `{label}`")));
                     continue;
                 };
                 let needed = width_for(target);
-                if needed > *width {
+                if needed > *width && *fixed {
+                    errors.push(err(*line, format!(
+                        "label `{label}` is at 0x{target:x}, which needs {needed} bytes — too wide for \
+                         PUSH{width} (write PUSH{needed}, or a bare PUSH to size it automatically)"
+                    )));
+                } else if needed > *width {
                     *width = needed;
                     grew = true;
                 }

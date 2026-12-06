@@ -28,6 +28,8 @@ fn usage() {
 ║  hinsdale-cli --asm <file.evm> --deploy  # wrap in a deployer ║
 ║  hinsdale-cli --to-asm <hex>          # bytecode -> source    ║
 ║  --asm-labels    also print the resolved label table          ║
+║  --unchecked     with --asm, skip jump-target checks: for     ║
+║                  reassembling --to-asm output byte-for-byte   ║
 ║  --annotate      with --to-asm, add offset comments (not      ║
 ║                  reassemblable; for reading only)             ║
 ╚═══════════════════════════════════════════════════════════════╝"
@@ -58,7 +60,8 @@ fn main() {
             process::exit(1);
         });
         run_assembler(path, args.iter().any(|a| a == "--deploy"),
-                      args.iter().any(|a| a == "--asm-labels"));
+                      args.iter().any(|a| a == "--asm-labels"),
+                      args.iter().any(|a| a == "--unchecked"));
         return;
     }
 
@@ -273,18 +276,30 @@ fn print_disassembly(report: &hinsdale::HinsdaleReport) {
 ///
 /// Prints the hex to stdout and a summary to stderr, so the hex can be piped
 /// straight into a transaction without filtering.
-fn run_assembler(path: &str, deploy: bool, show_labels: bool) {
+fn run_assembler(path: &str, deploy: bool, show_labels: bool, unchecked: bool) {
     let src = std::fs::read_to_string(PathBuf::from(path)).unwrap_or_else(|e| {
         eprintln!("[ERROR] Cannot read {path}: {e}");
         process::exit(1);
     });
 
-    let assembled = match hinsdale::asm::assemble(&src) {
+    // Checked by default: a constant jump to a non-JUMPDEST is the commonest
+    // hand-assembly bug. Disassembled real bytecode legitimately contains
+    // such pushes (dead branches, data that happens to precede a JUMP), so
+    // --unchecked reassembles it byte-for-byte instead.
+    let result = if unchecked {
+        hinsdale::asm::assemble_unchecked(&src)
+    } else {
+        hinsdale::asm::assemble(&src)
+    };
+    let assembled = match result {
         Ok(a) => a,
         Err(errors) => {
             eprintln!("[ERROR] assembly failed ({} problem(s)):", errors.len());
             for e in &errors {
                 eprintln!("  {e}");
+            }
+            if !unchecked && errors.iter().any(|e| e.to_string().contains("not a JUMPDEST")) {
+                eprintln!("  (reassembling --to-asm output? add --unchecked to reproduce it as-is)");
             }
             process::exit(1);
         }
