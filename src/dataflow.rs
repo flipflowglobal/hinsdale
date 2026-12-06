@@ -352,8 +352,10 @@ struct Interp<'a> {
     complete:   bool,
     /// CODECOPY regions with constant offset and length, and the constant
     /// lengths RETURN hands back — matched up to find deployed code.
-    codecopies: FxHashSet<(u64, u64)>,
-    returns:    FxHashSet<u64>,
+    /// (memory destination if constant, code offset, length)
+    codecopies: FxHashSet<(Option<u64>, u64, u64)>,
+    /// (memory offset if constant, length)
+    returns:    FxHashSet<(Option<u64>, u64)>,
 }
 
 impl<'a> Interp<'a> {
@@ -690,7 +692,8 @@ impl<'a> Interp<'a> {
                         }
                         if op == 0xf3 {
                             if let V::Const(len) = args[1] {    // RETURN(offset, length)
-                                self.returns.insert(len);
+                                let mem = match args[0] { V::Const(m) => Some(m), _ => None };
+                                self.returns.insert((mem, len));
                             }
                         }
                         // STOP, RETURN and SELFDESTRUCT commit the path's
@@ -727,7 +730,8 @@ impl<'a> Interp<'a> {
                             st.consume(v);
                         }
                         if let (V::Const(o), V::Const(l)) = (src, len) {
-                            self.codecopies.insert((o, l));
+                            let mem = match dest { V::Const(m) => Some(m), _ => None };
+                            self.codecopies.insert((mem, o, l));
                         }
                     }
                     0x37 => {                                       // CALLDATACOPY
@@ -855,12 +859,23 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     let mut reentrancy: Vec<ReentrancyFact> = it.reentrancy.into_iter().collect();
     reentrancy.sort_by_key(|r| (r.sstore_offset, r.call_offset));
 
-    // Deployed code: a constant region copied out of this code whose length
-    // is what RETURN hands back, never itself executed here. That is the
-    // constructor shape solc emits (and asm::wrap_deployer builds).
+    // Deployed code: a constant region copied out of this code and handed back
+    // by RETURN from the same place in memory, never itself executed here.
+    // That is the constructor shape solc emits (and asm::wrap_deployer
+    // builds). The memory offsets must agree when both are constant — a copy
+    // to 0 and a RETURN from 0x100 deploy different bytes. When either is not
+    // constant, as with solc's via-IR constructors, which copy to the
+    // free-memory pointer, lengths alone decide: requiring equality there
+    // would silently drop the runtime's findings.
+    let returned = |mem: Option<u64>, len: u64| it.returns.iter().any(|(rmem, rlen)| {
+        *rlen == len && match (mem, rmem) {
+            (Some(a), Some(b)) => a == *b,
+            _ => true,
+        }
+    });
     let mut deployed: Vec<(usize, usize)> = it.codecopies.iter()
-        .filter(|(_, len)| *len > 0 && it.returns.contains(len))
-        .map(|(off, len)| (*off as usize, *len as usize))
+        .filter(|(mem, _, len)| *len > 0 && returned(*mem, *len))
+        .map(|(_, off, len)| (*off as usize, *len as usize))
         .filter(|(off, len)| off.checked_add(*len).is_some_and(|end| end <= code.len()))
         .filter(|(off, len)| {
             dis.instructions.iter().zip(&it.reached)

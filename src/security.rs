@@ -49,8 +49,10 @@ pub struct SecurityReport {
     /// Byte offset where a compiler metadata tail starts, when one was found
     /// and excluded from analysis.
     pub metadata_start:    Option<usize>,
-    /// False when the dataflow pass hit a state cap or its step budget, so
-    /// path-based findings (reentrancy, unchecked returns) may be incomplete.
+    /// False when any path went unexplored — a jump whose target could not
+    /// be resolved, or a state or step budget hit — so path-based findings
+    /// (reentrancy, unchecked returns) may be incomplete. Always false when a
+    /// DATAFLOW_INCOMPLETE finding is reported.
     pub dataflow_complete: bool,
     /// Jumps whose target could not be resolved to a JUMPDEST.
     pub unresolved_jumps:  usize,
@@ -354,7 +356,9 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     // actually run, so each deployed region is analysed as its own contract
     // and its findings reported at their offsets within this input.
     let mut unresolved_jumps = facts.unresolved_jumps;
-    let mut dataflow_complete = facts.complete;
+    // An unresolved jump is unexplored paths too, not only a hit budget; the
+    // flag must agree with the DATAFLOW_INCOMPLETE finding.
+    let mut dataflow_complete = facts.complete && facts.unresolved_jumps == 0;
     if !facts.deployed.is_empty() {
         let code = dataflow::reconstruct(disasm);
         for &(off, len) in &facts.deployed {

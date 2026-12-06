@@ -953,3 +953,87 @@ fn write_before_the_branch_is_dropped_where_the_call_failed() {
     "));
     assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
 }
+
+// ── Regressions from the sixth Codex review ───────────────────────────────
+
+/// Codex: an unresolved jump emitted DATAFLOW_INCOMPLETE while the boolean
+/// still read `dataflow_complete: true`. The two must agree.
+#[test]
+fn incomplete_flag_agrees_with_the_finding() {
+    let r = report_asm(&format!("{CALL_ALL_GAS}\nPOP\nPUSH0\nCALLDATALOAD\nJUMP"));
+    assert!(r.unresolved_jumps > 0);
+    assert!(has(&r, "DATAFLOW_INCOMPLETE"));
+    assert!(!r.dataflow_complete, "flag says complete while the finding says incomplete");
+}
+
+/// The invariant, across every real fixture: the finding implies the flag.
+#[test]
+fn incomplete_finding_always_clears_the_flag() {
+    for hex_text in [
+        include_str!("fixtures/reentrant_vault.runtime.hex"),
+        include_str!("fixtures/hinsdale_receiver.runtime.hex"),
+        include_str!("fixtures/destructible.init.hex"),
+        include_str!("fixtures/reentrant_vault.init.hex"),
+        include_str!("fixtures/transfer_then_write.runtime.hex"),
+    ] {
+        let r = report_hex(hex_text);
+        assert!(!has(&r, "DATAFLOW_INCOMPLETE") || !r.dataflow_complete);
+    }
+}
+
+/// Codex: deployed regions were matched on length alone. Copying to memory
+/// 0 and returning from 0x100 deploys other bytes, so the copied region —
+/// here holding a SELFDESTRUCT — is not the deployed contract.
+#[test]
+fn copy_and_return_from_different_memory_is_not_deployed() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH region
+        PUSH0
+        CODECOPY            ; region → memory 0
+        PUSH1 0x02
+        PUSH2 0x0100
+        RETURN              ; but return memory 0x100
+    region:
+        .byte 0x33ff        ; CALLER SELFDESTRUCT
+    ");
+    assert!(!has(&r, "SELFDESTRUCT"), "undeployed bytes analysed: {:?}", patterns(&r));
+}
+
+/// Control: the same region returned from where it was copied IS deployed.
+#[test]
+fn copy_and_return_from_the_same_memory_is_deployed() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH region
+        PUSH0
+        CODECOPY
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    region:
+        .byte 0x33ff
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}
+
+/// Control: solc's via-IR constructors copy to the free-memory pointer, a
+/// non-constant offset. Lengths alone decide there; requiring a constant
+/// match would drop the runtime's findings again.
+#[test]
+fn via_ir_constructor_shape_is_still_followed() {
+    let r = report_asm("
+        PUSH1 0x40
+        MLOAD               ; p = free-memory pointer
+        PUSH1 0x02
+        PUSH region
+        DUP3
+        CODECOPY            ; region → memory p
+        PUSH1 0x02
+        SWAP1
+        RETURN              ; return memory p
+    region:
+        .byte 0x33ff
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}
