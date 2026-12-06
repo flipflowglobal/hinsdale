@@ -363,14 +363,23 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
     // An unresolved jump is unexplored paths too, not only a hit budget; the
     // flag must agree with the DATAFLOW_INCOMPLETE finding.
     let mut dataflow_complete = facts.complete && facts.unresolved_jumps == 0;
-    for &(mem, len) in &facts.unanalysed_deploys {
+    for gap in &facts.unanalysed_deploys {
+        let len = gap.len.map_or("a computed number of".into(), |l| l.to_string());
+        let mem = gap.mem.map_or("a computed offset".into(), |m| format!("0x{m:x}"));
+        let why = if gap.chunked {
+            "that CODECOPY only partly fills (no single copy matches) — the returned code was \
+             assembled from several pieces"
+        } else {
+            "on a path that never reads calldata, as init code does, and no copy of this code \
+             explains it — if this is a constructor, the runtime was built in memory or fetched \
+             from elsewhere"
+        };
         findings.push(finding(
             Severity::Info,
             "Deployed code not analysed",
             &format!(
-                "RETURN hands back {len} bytes from memory 0x{mem:x} that CODECOPY only partly fills \
-                 (no single copy matches) — the returned code was assembled from several pieces and \
-                 was not reconstructed or analysed"
+                "RETURN hands back {len} bytes from memory at {mem} {why}; those bytes were not \
+                 reconstructed or analysed"
             ),
             None,
             "DEPLOYED_NOT_ANALYZED",

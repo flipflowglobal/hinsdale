@@ -126,6 +126,15 @@ class SecurityReport:
     # False in the Python fallback, which scans bytes for a few opcodes but
     # builds no CFG and runs none of the dataflow-based detectors.
     analyzed:         bool = True
+    # True only when the Rust dataflow explored every path: no unresolved
+    # jump, no budget hit, no deployed code left unanalysed. When False,
+    # path-based detectors (reentrancy, unchecked returns) may have missed
+    # something, so an empty findings list does not mean "clean". Always
+    # False in the fallback, where no dataflow ran.
+    dataflow_complete: bool = False
+    # Jumps whose target could not be resolved. None in the fallback, which
+    # never looks at jumps.
+    unresolved_jumps:  Optional[int] = None
 
 
 @dataclass
@@ -289,6 +298,8 @@ def _parse_report(data: dict) -> HinsdaleReport:
         sload_count      = se["sload_count"],
         call_count       = se["call_count"],
         risk_score       = se["risk_score"],
+        dataflow_complete = se["dataflow_complete"],
+        unresolved_jumps  = se["unresolved_jumps"],
     )
 
     storage_slots = [
@@ -429,6 +440,8 @@ def _py_fallback(bytecode: bytes) -> HinsdaleReport:
         call_count  =sum(1 for x in instrs if x.opcode==0xf1),
         risk_score  =None,        # not analyzed — see SecurityReport.analyzed
         analyzed    =False,
+        dataflow_complete=False,  # no dataflow ran
+        unresolved_jumps =None,
     )
 
     elapsed_ms = (time.monotonic() - t0) * 1000

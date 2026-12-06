@@ -129,6 +129,7 @@ for f in r.findings:
 # Risk score: 0-100, or None if security analysis did not run
 print(r.risk_score)
 print(r.analyzed)    # False on the Python fallback
+print(r.security.dataflow_complete)  # False if any path went unexplored
 
 # Refuse the fallback anywhere an absence of findings will be trusted
 h = Hinsdale(strict=True)       # raises if hinsdale-cli cannot be found
@@ -203,9 +204,12 @@ addresses on the stack so internal-function returns resolve:
   copies its runtime out of its own code with `CODECOPY` and hands it back
   with `RETURN` from the same memory — the offsets must agree when both are
   constant; via-IR constructors copy to the free-memory pointer, so there
-  length alone decides. A runtime assembled from several copies matches no
-  single one and isn't reconstructed; it is reported as
-  `DEPLOYED_NOT_ANALYZED` rather than silently skipped. To the constructor
+  length alone decides. Returned bytes no single copy explains are not
+  reconstructed — a runtime assembled from several copies, or one built
+  with `MSTORE` or fetched with `EXTCODECOPY` on a path that never reads
+  calldata (init code never does; compiled runtimes always do before
+  returning) — and are reported as `DEPLOYED_NOT_ANALYZED`, which clears
+  `dataflow_complete`, rather than silently skipped. To the constructor
   that runtime is data. Each deployed
   region is analysed as its own contract and its findings reported at their
   offsets within the input, so init code and runtime report the same issues.
@@ -377,8 +381,8 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (117)
-python3 python/test_hinsdale.py     # Python wrapper (8)
+cargo test                          # Rust: assembler, detectors, selectors (123)
+python3 python/test_hinsdale.py     # Python wrapper (10)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM
 ```

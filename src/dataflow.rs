@@ -171,11 +171,25 @@ pub struct Facts {
     /// constructor does. To the constructor they are data, so liveness
     /// excludes them; the security pass analyses each as its own contract.
     pub deployed:         Vec<(usize, usize)>,
-    /// Returned memory (offset, length) that CODECOPY writes into but no
-    /// single copy matches — say, a runtime assembled from several chunks.
-    /// Its bytes are not reconstructed, so it is reported as unanalysed
-    /// rather than silently skipped.
-    pub unanalysed_deploys: Vec<(usize, usize)>,
+    /// Returned memory that may be deployed code but is not a copy of a
+    /// region of this code, so its bytes are not reconstructed. Reported as
+    /// unanalysed rather than silently skipped.
+    pub unanalysed_deploys: Vec<UnanalysedDeploy>,
+}
+
+/// A RETURN whose bytes may be deployed code the analysis never saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnanalysedDeploy {
+    /// Memory offset and length, where constant.
+    pub mem: Option<usize>,
+    pub len: Option<usize>,
+    /// Why it counts as possible deployed code:
+    /// true  — CODECOPY writes into it but no single copy matches it, e.g. a
+    ///         runtime copied in several chunks;
+    /// false — no copy explains it and the path never read calldata, so this
+    ///         is what init code looks like (a runtime built with MSTORE, or
+    ///         fetched with EXTCODECOPY / RETURNDATACOPY).
+    pub chunked: bool,
 }
 
 impl Facts {
@@ -291,6 +305,11 @@ struct State {
     used:       Vec<u32>,
     /// Calldata-derived data has been written to memory on this path.
     mem_tainted: bool,
+    /// This path executed CALLDATALOAD, CALLDATASIZE or CALLDATACOPY. Init
+    /// code never does (constructor arguments are appended to the code);
+    /// every compiler-generated runtime does before returning, since its
+    /// dispatcher checks CALLDATASIZE first.
+    read_calldata: bool,
     /// Storage writes after a call on this path: (call id, SSTORE offset).
     /// Reported only if the path commits; a revert undoes them.
     pending:    Vec<(u32, usize)>,
@@ -306,6 +325,7 @@ impl State {
         self.executed.hash(&mut h);
         self.used.hash(&mut h);
         self.mem_tainted.hash(&mut h);
+        self.read_calldata.hash(&mut h);
         self.pending.hash(&mut h);
         h.finish()
     }
@@ -397,8 +417,9 @@ struct Interp<'a> {
     /// lengths RETURN hands back — matched up to find deployed code.
     /// (memory destination if constant, code offset, length)
     codecopies: FxHashSet<(Option<u64>, u64, u64)>,
-    /// (memory offset if constant, length)
-    returns:    FxHashSet<(Option<u64>, u64)>,
+    /// (memory offset if constant, length if constant, path read calldata)
+    /// for every RETURN that is not known to be empty.
+    returns:    FxHashSet<(Option<u64>, Option<u64>, bool)>,
 }
 
 impl<'a> Interp<'a> {
@@ -443,7 +464,7 @@ impl<'a> Interp<'a> {
         let mut work: Vec<State> = vec![State {
             pc: 0, stack: Vec::new(), interactions: Vec::new(), pre_slots: Vec::new(),
             sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
-            mem_tainted: false, pending: Vec::new(),
+            mem_tainted: false, read_calldata: false, pending: Vec::new(),
         }];
         let mut steps = 0usize;
 
@@ -483,6 +504,9 @@ impl<'a> Interp<'a> {
                     continue 'paths;
                 }
                 self.reached[st.pc] = true;
+                if matches!(op, 0x35..=0x37) {        // CALLDATALOAD/SIZE/COPY
+                    st.read_calldata = true;
+                }
 
                 match op {
                     // ── stack movement: never a "use" ───────────────────
@@ -733,11 +757,9 @@ impl<'a> Interp<'a> {
                         for v in &args {
                             st.consume(*v);
                         }
-                        if op == 0xf3 {
-                            if let V::Const(len) = args[1] {    // RETURN(offset, length)
-                                let mem = match args[0] { V::Const(m) => Some(m), _ => None };
-                                self.returns.insert((mem, len));
-                            }
+                        if op == 0xf3 && args[1] != V::Const(0) {   // RETURN(offset, length)
+                            let konst = |v: V| match v { V::Const(c) => Some(c), _ => None };
+                            self.returns.insert((konst(args[0]), konst(args[1]), st.read_calldata));
                         }
                         // STOP, RETURN and SELFDESTRUCT commit the path's
                         // effects; REVERT and invalid opcodes roll them back.
@@ -910,8 +932,8 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     // constant, as with solc's via-IR constructors, which copy to the
     // free-memory pointer, lengths alone decide: requiring equality there
     // would silently drop the runtime's findings.
-    let returned = |mem: Option<u64>, len: u64| it.returns.iter().any(|(rmem, rlen)| {
-        *rlen == len && match (mem, rmem) {
+    let returned = |mem: Option<u64>, len: u64| it.returns.iter().any(|(rmem, rlen, _)| {
+        *rlen == Some(len) && match (mem, rmem) {
             (Some(a), Some(b)) => a == *b,
             _ => true,
         }
@@ -928,21 +950,40 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     deployed.sort_unstable();
     deployed.dedup();
 
-    // A constant RETURN interval that CODECOPY partly fills, with no single
-    // copy matching it, hands back code assembled some other way. No compiler
-    // emits that shape and its bytes are not reconstructed here; say so.
-    let mut unanalysed_deploys: Vec<(usize, usize)> = it.returns.iter()
-        .filter_map(|(mem, len)| mem.map(|m| (m, *len)))
-        .filter(|(_, len)| *len > 0)
-        .filter(|(m, len)| !it.codecopies.iter().any(|(d, _, cl)| {
-            cl == len && d.map_or(true, |d| d == *m)
-        }))
-        .filter(|(m, len)| it.codecopies.iter().any(|(d, _, cl)| {
-            d.is_some_and(|d| d < m.saturating_add(*len) && *m < d.saturating_add(*cl))
-        }))
-        .map(|(m, len)| (m as usize, len as usize))
+    // Returns that may hand back code this analysis never saw, because no
+    // single copy of a region of this code explains them:
+    //  - a constant interval CODECOPY only partly fills: code assembled from
+    //    several chunks;
+    //  - any return on a path that never read calldata: the shape of init
+    //    code, whose runtime may have been built with MSTORE or fetched
+    //    from elsewhere. A runtime that returns without reading calldata is
+    //    reported too — unusual, and only costs an Info finding.
+    // Their bytes are not reconstructed; say so rather than skip them.
+    let mut gaps: std::collections::BTreeMap<(Option<u64>, Option<u64>), bool> = Default::default();
+    for &(mem, len, read_calldata) in &it.returns {
+        let explained = len.is_some_and(|l| it.codecopies.iter().any(|(d, _, cl)| {
+            *cl == l && match (d, mem) { (Some(a), Some(b)) => *a == b, _ => true }
+        }));
+        if explained {
+            continue;
+        }
+        let chunked = match (mem, len) {
+            (Some(m), Some(l)) => it.codecopies.iter().any(|(d, _, cl)| {
+                d.is_some_and(|d| d < m.saturating_add(l) && m < d.saturating_add(*cl))
+            }),
+            _ => false,
+        };
+        if chunked || !read_calldata {
+            *gaps.entry((mem, len)).or_default() |= chunked;
+        }
+    }
+    let unanalysed_deploys: Vec<UnanalysedDeploy> = gaps.into_iter()
+        .map(|((mem, len), chunked)| UnanalysedDeploy {
+            mem: mem.map(|m| m as usize),
+            len: len.map(|l| l as usize),
+            chunked,
+        })
         .collect();
-    unanalysed_deploys.sort_unstable();
 
     Facts {
         deployed,

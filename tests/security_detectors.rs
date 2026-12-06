@@ -1067,10 +1067,13 @@ fn runtime_assembled_from_chunks_is_reported_unanalysed() {
 }
 
 /// Control: an ordinary function return — memory written by MSTORE, no
-/// CODECOPY — is not deployed code and must not trip the warning.
+/// CODECOPY — is not deployed code and must not trip the warning. Runtimes
+/// read calldata before returning (the dispatcher checks CALLDATASIZE).
 #[test]
 fn ordinary_return_is_not_unanalysed_deployed_code() {
     let r = report_asm("
+        CALLDATASIZE        ; dispatcher
+        POP
         PUSH1 0x2a
         PUSH0
         MSTORE
@@ -1087,6 +1090,8 @@ fn ordinary_return_is_not_unanalysed_deployed_code() {
 #[test]
 fn codecopy_to_unrelated_memory_does_not_flag_a_return() {
     let r = report_asm("
+        CALLDATASIZE        ; dispatcher
+        POP
         PUSH1 0x02
         PUSH table
         PUSH2 0x0200
@@ -1194,4 +1199,125 @@ fn many_writes_after_a_call_each_get_one_finding() {
     let r = analyze_security(&disassemble(&code));
     let reports: Vec<_> = r.findings.iter().filter(|f| f.pattern == "SSTORE_AFTER_CALL").collect();
     assert_eq!(reports.len(), WRITES);
+}
+
+// ── Regressions from the ninth Codex review ───────────────────────────────
+
+/// Codex: init code that builds its runtime with MSTORE and returns it had
+/// no CODECOPY to match, so the runtime — here CALLER; SELFDESTRUCT — was
+/// neither analysed nor reported, and coverage read complete.
+#[test]
+fn runtime_built_with_mstore_is_reported_unanalysed() {
+    let r = report_asm("
+        PUSH32 0x33ff000000000000000000000000000000000000000000000000000000000000
+        PUSH0
+        MSTORE
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete, "an unanalysed runtime is incomplete coverage");
+}
+
+/// Same gap when the runtime is fetched from another contract and returned
+/// with a computed length — the metamorphic-contract shape.
+#[test]
+fn runtime_fetched_with_extcodecopy_is_reported_unanalysed() {
+    let r = report_asm("
+        CALLER
+        EXTCODESIZE
+        PUSH0
+        PUSH0
+        CALLER
+        EXTCODECOPY
+        CALLER
+        EXTCODESIZE
+        PUSH0
+        RETURN
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete);
+}
+
+/// Control: returning nothing deploys nothing.
+#[test]
+fn empty_return_is_not_unanalysed_deployed_code() {
+    let r = report_asm("
+        PUSH0
+        PUSH0
+        RETURN
+    ");
+    assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+}
+
+/// Control: real compiler output — every fixture, as runtime and as init
+/// code — is fully explained: runtimes read calldata before returning, and
+/// constructors return a single CODECOPY.
+#[test]
+fn compiled_fixtures_have_no_unanalysed_deploys() {
+    for (name, hex_text) in [
+        ("arbitrary_delegate.runtime", include_str!("fixtures/arbitrary_delegate.runtime.hex")),
+        ("destructible.init", include_str!("fixtures/destructible.init.hex")),
+        ("destructible.runtime", include_str!("fixtures/destructible.runtime.hex")),
+        ("gas_limited_value_call.runtime", include_str!("fixtures/gas_limited_value_call.runtime.hex")),
+        ("hinsdale_receiver.runtime", include_str!("fixtures/hinsdale_receiver.runtime.hex")),
+        ("reentrant_vault.init", include_str!("fixtures/reentrant_vault.init.hex")),
+        ("reentrant_vault.runtime", include_str!("fixtures/reentrant_vault.runtime.hex")),
+        ("timestamp_gate.runtime", include_str!("fixtures/timestamp_gate.runtime.hex")),
+        ("transfer_then_write.runtime", include_str!("fixtures/transfer_then_write.runtime.hex")),
+        ("tx_origin_auth.runtime", include_str!("fixtures/tx_origin_auth.runtime.hex")),
+        ("unchecked_call.runtime", include_str!("fixtures/unchecked_call.runtime.hex")),
+    ] {
+        let r = report_hex(hex_text);
+        assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "{name}: got {:?}", patterns(&r));
+    }
+}
+
+/// "Read calldata" is per path: a calldata read on one branch must not hide
+/// a calldata-free path to the same RETURN. Both branch orders, since the
+/// order paths are explored in decides which one reaches the join first.
+#[test]
+fn calldata_read_on_one_branch_does_not_cover_the_other() {
+    for (name, read_when) in [("read on fall-through", "ISZERO"), ("read when jumping", "")] {
+        let r = report_asm(&format!("
+            CALLVALUE
+            {read_when}
+            PUSH join
+            JUMPI
+            CALLDATASIZE
+            POP
+        join:
+            JUMPDEST
+            PUSH1 0x2a
+            PUSH0
+            MSTORE
+            PUSH1 0x20
+            PUSH0
+            RETURN
+        "));
+        assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "{name}: got {:?}", patterns(&r));
+    }
+}
+
+/// A same-length CODECOPY to different memory doesn't explain a return:
+/// the bytes handed back at 0 were built with MSTORE, not copied.
+#[test]
+fn same_length_copy_elsewhere_does_not_explain_a_return() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH table
+        PUSH2 0x0200
+        CODECOPY            ; 2 bytes → memory 0x200
+        PUSH32 0x33ff000000000000000000000000000000000000000000000000000000000000
+        PUSH0
+        MSTORE
+        PUSH1 0x02
+        PUSH0
+        RETURN              ; 2 bytes from memory 0, built by MSTORE
+    table:
+        .byte 0xaabb
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
 }

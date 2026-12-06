@@ -66,6 +66,11 @@ class FallbackIsHonest(unittest.TestCase):
         self.assertIn("NOT ANALYZED", r.summary())
         self.assertNotIn("risk=0", r.summary())
 
+    def test_fallback_never_claims_complete_coverage(self):
+        r = self.fallback().analyze(fixture("reentrant_vault"))
+        self.assertFalse(r.security.dataflow_complete)
+        self.assertIsNone(r.security.unresolved_jumps)
+
     def test_comparing_unanalyzed_risk_fails_loudly(self):
         r = self.fallback().analyze(fixture("reentrant_vault"))
         with self.assertRaises(TypeError):
@@ -92,6 +97,18 @@ class RustBackend(unittest.TestCase):
         self.assertTrue(r.analyzed)
         self.assertIn("SSTORE_AFTER_CALL", [f.pattern for f in r.findings])
         self.assertGreater(r.risk_score, 0)
+
+    def test_coverage_reaches_python(self):
+        # A fully explored contract says so...
+        r = Hinsdale().analyze(fixture("reentrant_vault"))
+        self.assertTrue(r.security.dataflow_complete)
+        self.assertEqual(r.security.unresolved_jumps, 0)
+        # ...and one with a jump to a computed target does not:
+        # CALLVALUE; JUMP — the target cannot be resolved.
+        r = Hinsdale().analyze("3456")
+        self.assertFalse(r.security.dataflow_complete)
+        self.assertEqual(r.security.unresolved_jumps, 1)
+        self.assertEqual(r.raw["security"]["dataflow_complete"], r.security.dataflow_complete)
 
     def test_env_var_overrides_discovery(self):
         os.environ["HINSDALE_CLI"] = str(BINARY)
