@@ -167,7 +167,9 @@ Path-based checks run on an abstract interpreter (`src/dataflow.rs`) that
 explores from offset 0, follows both arms of every branch, and tracks return
 addresses on the stack so internal-function returns resolve:
 
-- **Reentrancy** — a storage write that executes after a gas-forwarding
+- **Reentrancy** — a storage write (`SSTORE`, or `TSTORE`: transient state
+  is just as visible to a re-entrant call for the rest of the transaction)
+  that executes after a gas-forwarding
   `CALL`, `CALLCODE` or `DELEGATECALL` (delegated code can make calls of its
   own), or after `CREATE`/`CREATE2` (the new contract's constructor runs, and
   can call back, before it returns; a branch on its address being zero —
@@ -190,7 +192,13 @@ addresses on the stack so internal-function returns resolve:
   encode gas as `iszero(v) * 2300`, which is exactly 2300 in total either way,
   and is recognised as safe. That recognition assumes the `iszero` operand is
   the call's value, as it always is in compiler output; value identity isn't
-  tracked, because it would split abstract states at every branch.
+  tracked, because it would split abstract states at every branch. The
+  stipend only rules out re-entry that writes *storage*: a `TSTORE` costs
+  100 gas, so in code that uses transient storage, stipend calls count too.
+
+  Guards are recognised in either kind of storage, each its own address
+  space, and at 32-byte slots such as OpenZeppelin's ERC-7201 and
+  transient-guard slots, which are told apart by a hash of their value.
 - **Unchecked call return** — some path executes the call and ends
   successfully without the success flag ever reaching a branch, store, hash,
   log, call argument or return. Transforming the flag (`iszero(ok)`,
@@ -212,7 +220,12 @@ addresses on the stack so internal-function returns resolve:
   copies its runtime out of its own code with `CODECOPY` and hands it back
   with `RETURN` from the same memory, on the same path — the offsets must
   agree when both are constant; via-IR constructors copy to the free-memory
-  pointer, so there length alone decides. A copy overwritten by a later bulk
+  pointer, so there length alone decides. Writing over the copy with
+  `MSTORE` only inside PUSH operands — how solc fills immutables, at
+  `add(0, k)` or `add(p, k)` from the free-memory pointer — keeps it the
+  analysed runtime; a write onto an opcode, or one whose place cannot be
+  related to the copy, gets it analysed anyway but reported as
+  `DEPLOYED_NOT_ANALYZED` (modified). A copy overwritten by a later bulk
   memory write is forgotten; when memory offsets are unknown and several
   copies could fill the returned interval, each is analysed. A copy that runs past the end of
   the code is zero-padded, as `CODECOPY` does, and analysed padded. Returned bytes no single copy explains are not
@@ -403,7 +416,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (148)
+cargo test                          # Rust: assembler, detectors, selectors (158)
 python3 python/test_hinsdale.py     # Python wrapper (11)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

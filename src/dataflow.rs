@@ -220,6 +220,18 @@ enum V {
     /// anything else yields Unknown. Not a call's success flag: using it or
     /// not is no "checked" question.
     Created(u32, Pol),
+    /// A constant too wide for `Const` (PUSH9..PUSH32 above 2^64), known by
+    /// a hash of its value: enough to tell one storage slot from another —
+    /// ERC-7201 and OpenZeppelin transient-guard slots are keccak hashes —
+    /// though not to compute with.
+    Word(u64),
+    /// The free-memory pointer read by the MLOAD at instruction `.0`, plus a
+    /// constant `.1`. Only on paths that never read calldata — init code —
+    /// and only while it points into a region copied on the path, so a
+    /// via-IR constructor's `codecopy(p, …)`, `mstore(add(p, k), immutable)`
+    /// and `return(p, …)` can be related. Pointer arithmetic anywhere else
+    /// (an ABI-decoding loop) stays Unknown and cannot multiply states.
+    Ptr(u32, u64),
     Calldata,
     Unknown,
 }
@@ -312,6 +324,10 @@ pub enum GapReason {
     /// A single copy explains it, but it runs past the end of the code by
     /// more than `MAX_DEPLOYED_LEN` allows reconstructing.
     Oversized,
+    /// A copy explains it and was analysed, but the copied bytes were then
+    /// written over — on an opcode rather than PUSH data, or at an unknown
+    /// place — so what is deployed may differ from what was analysed.
+    Modified,
 }
 
 /// Longest deployed region reconstructed for analysis, zero padding
@@ -427,10 +443,10 @@ struct State {
     /// cannot act on stale state.
     interactions: Vec<u32>,
     /// Guard candidates: (slot, value) constant writes made before any
-    /// re-entrant call, to a constant slot this path had already SLOADed.
-    pre_slots:  Vec<(u64, u64)>,
-    /// Constant slots SLOADed on this path (the guard's entry check).
-    sloaded:    Vec<u64>,
+    /// re-entrant call, to a constant slot this path had already read.
+    pre_slots:  Vec<(Slot, u64)>,
+    /// Constant slots read on this path (the guard's entry check).
+    sloaded:    Vec<Slot>,
     /// External calls executed on this path, and those whose success flag
     /// this path consumed. Sorted, deduplicated.
     executed:   Vec<u32>,
@@ -451,14 +467,78 @@ struct State {
     /// iteration's; for these ids, failure rolls nothing back.
     sticky:     Vec<u32>,
     /// CODECOPYs of a constant code region on this path: (memory destination
-    /// if constant, code offset, length). A RETURN is explained as deployed
+    /// if constant, code offset, length, modified since). `modified` means a
+    /// later write may have changed the copied bytes in a way that matters —
+    /// see `patch` and `overwrite`. A RETURN is explained as deployed
     /// code only by a copy on its own path.
-    copies:     Vec<(Option<u64>, u64, u64)>,
+    copies:     Vec<(Mem, u64, u64, bool)>,
     /// Calls executed again — a loop — whose earlier execution's flag was
     /// never used and is gone from the stack: that execution's result was
     /// discarded, whatever later iterations do with theirs.
     orphaned:   Vec<u32>,
 }
+
+/// A constant storage or transient-storage slot: (kind, key). Bit 0 of kind
+/// is set for transient storage — a separate address space, so TSTORE to
+/// slot 0 says nothing about SSTORE slot 0 — and bit 1 when the key is a
+/// `V::Word` hash rather than the value itself.
+type Slot = (u8, u64);
+
+fn slot_of(key: V, transient: bool) -> Option<Slot> {
+    match key {
+        V::Const(k) => Some((transient as u8, k)),
+        V::Word(h)  => Some((transient as u8 | 2, h)),
+        _ => None,
+    }
+}
+
+/// Identity of a wide PUSH value: its hex digits without leading zeros, so
+/// PUSH20 x and PUSH32 x agree.
+fn word_key(hex: &str) -> u64 {
+    let mut h = FxHasher::default();
+    hex.trim_start_matches("0x").trim_start_matches('0').hash(&mut h);
+    h.finish()
+}
+
+/// Where a copy sits in memory: at a constant offset, at a constant offset
+/// from a free-memory pointer (`V::Ptr`), or unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Mem {
+    Abs(u64),
+    Sym(u32, u64),
+    Unknown,
+}
+
+fn mem_of(v: V) -> Mem {
+    match v {
+        V::Const(m) => Mem::Abs(m),
+        V::Ptr(id, k) => Mem::Sym(id, k),
+        _ => Mem::Unknown,
+    }
+}
+
+impl Mem {
+    /// `self - other` when both are in the same space, else None.
+    fn minus(self, other: Mem) -> Option<i128> {
+        match (self, other) {
+            (Mem::Abs(a), Mem::Abs(b)) => Some(a as i128 - b as i128),
+            (Mem::Sym(i, a), Mem::Sym(j, b)) if i == j => Some(a as i128 - b as i128),
+            _ => None,
+        }
+    }
+
+    /// A write of `width` bytes here cannot reach a copy at an unknown or
+    /// pointer-relative place: it ends below FREE_MEMORY_START, where the
+    /// pointer never points.
+    fn below_free_memory(self, width: u64) -> bool {
+        matches!(self, Mem::Abs(o) if o.saturating_add(width) <= FREE_MEMORY_START)
+    }
+}
+
+/// Where solc's free memory starts. A copy to an unknown offset is taken to
+/// be at or above it — copies go to the free-memory pointer — so writes to
+/// the scratch space and the pointer itself below it cannot touch one.
+const FREE_MEMORY_START: u64 = 0x80;
 
 /// Distinct CODECOPYs remembered per path. Constructors make one; runtimes
 /// rarely make any. Beyond this, further copies are not remembered, and a
@@ -541,6 +621,34 @@ impl State {
         }
     }
 
+    /// An MSTORE/MSTORE8 of `width` bytes at `off`. Writing inside a copy is
+    /// how solc fills in immutables: the 32 bytes land exactly on a PUSH32
+    /// operand of the copied runtime, so instructions are unchanged and only
+    /// a pushed constant differs. A write that touches any other byte — an
+    /// opcode — changes the code itself; so may one at an unknown place.
+    /// Either marks the copy modified (`is_operand` says, per byte of the
+    /// copied region, whether it is PUSH data).
+    fn patch(&mut self, off: V, width: u64, is_operand: &mut impl FnMut(u64, u64, u64) -> bool) {
+        let at = mem_of(off);
+        for c in &mut self.copies {
+            if c.3 {
+                continue;
+            }
+            let (dest, code_off, len) = (c.0, c.1, c.2);
+            c.3 = match at.minus(dest) {
+                Some(rel) => {
+                    // Bytes [rel, rel + width) of the copy, clipped to it.
+                    let lo = rel.max(0);
+                    let hi = (rel + width as i128).min(len as i128);
+                    lo < hi && !(lo..hi).all(|m| is_operand(code_off, len, m as u64))
+                }
+                // Unrelated places: only a write below free memory provably
+                // misses a copy that is not at a constant offset.
+                None => !(!matches!(dest, Mem::Abs(_)) && at.below_free_memory(width)),
+            };
+        }
+    }
+
     /// A bulk write of `len` bytes to memory at `dest` (CODECOPY,
     /// CALLDATACOPY, EXTCODECOPY, RETURNDATACOPY, MCOPY). Remembered copies
     /// it overlaps no longer describe that memory. With an unknown length,
@@ -549,15 +657,29 @@ impl State {
     /// several of them deploys each (see `record_return`). MSTORE is not a
     /// bulk write: solc patches immutables into the copied runtime with it.
     fn overwrite(&mut self, dest: V, len: V) {
-        let V::Const(d) = dest else { return };
-        let end = match len {
-            V::Const(0) => return,
-            V::Const(l) => d.saturating_add(l),
-            _ => u64::MAX,
-        };
-        self.copies.retain(|(m, _, l)| match m {
-            Some(m) => *m >= end || m.saturating_add(*l) <= d,
-            None => true,
+        if len == V::Const(0) {
+            return;
+        }
+        let at = mem_of(dest);
+        let width = match len { V::Const(l) => Some(l), _ => None };
+        self.copies.retain_mut(|c| {
+            match at.minus(c.0) {
+                // Same address space: drop the copy if the write covers any
+                // of it (everything from `at` up, when the length is unknown).
+                Some(rel) => {
+                    let end = width.map_or(i128::MAX, |w| rel + w as i128);
+                    end <= 0 || rel >= c.2 as i128
+                }
+                // Unrelated places: it may or may not have been hit.
+                None => {
+                    let clear = !matches!(c.0, Mem::Abs(_))
+                        && width.is_some_and(|w| at.below_free_memory(w));
+                    if !clear {
+                        c.3 = true;
+                    }
+                    true
+                }
+            }
         });
     }
 
@@ -605,6 +727,38 @@ struct Interp<'a> {
     /// RETURNs no copy on their own path explains that may be deployed code:
     /// (memory offset, length) where constant → CODECOPY partly fills it.
     gaps:       FxHashMap<(Option<u64>, Option<u64>), GapReason>,
+    /// The raw bytes, for checking what a memory write lands on in a copy.
+    code:       Vec<u8>,
+    /// The code contains TSTORE, so a re-entrant frame on a 2300-gas stipend
+    /// can still change state.
+    has_tstore: bool,
+    /// Per copied region (code offset, length): which bytes are PUSH data.
+    operand_masks: FxHashMap<(u64, u64), Vec<bool>>,
+}
+
+/// Which bytes of the code region (`off`, `len`), disassembled on its own as
+/// deployed code is, are PUSH operands. Zero padding past the end of the code
+/// is STOPs. Regions longer than MAX_DEPLOYED_LEN are not decoded: none of
+/// their bytes count as operands, so any write marks the copy modified.
+fn operand_mask<'m>(
+    masks: &'m mut FxHashMap<(u64, u64), Vec<bool>>, code: &[u8], off: u64, len: u64,
+) -> &'m Vec<bool> {
+    masks.entry((off, len)).or_insert_with(|| {
+        if len as usize > MAX_DEPLOYED_LEN {
+            return Vec::new();
+        }
+        let start = (off as usize).min(code.len());
+        let mut bytes = code[start..(off as usize).saturating_add(len as usize).min(code.len()).max(start)].to_vec();
+        bytes.resize(len as usize, 0);
+        let mut mask = vec![false; bytes.len()];
+        for ins in &crate::disasm::disassemble(&bytes).instructions {
+            let n = crate::opcodes::push_size(ins.opcode) as usize;
+            for m in mask.iter_mut().skip(ins.offset + 1).take(n) {
+                *m = true;
+            }
+        }
+        mask
+    })
 }
 
 impl<'a> Interp<'a> {
@@ -646,17 +800,25 @@ impl<'a> Interp<'a> {
     /// built with MSTORE or fetched from elsewhere. (A runtime that returns
     /// without reading calldata is recorded too: unusual, and only costs an
     /// Info finding.)
-    fn record_return(&mut self, st: &State, mem: V, len: V) {
+    fn record_return(&mut self, st: &State, mem_v: V, len: V) {
         let konst = |v: V| match v { V::Const(c) => Some(c), _ => None };
-        let (mem, len) = (konst(mem), konst(len));
+        let at = mem_of(mem_v);
+        let (mem, len) = (konst(mem_v), konst(len));
         // Copies overwritten since are gone from `st.copies`; any left that
         // could fill this interval are each analysed — when memory offsets
         // are unknown, which one landed last cannot be told.
         let mut explained = false;
         if let Some(l) = len {
-            for &(d, off, cl) in &st.copies {
-                if cl == l && match (d, mem) { (Some(a), Some(b)) => a == b, _ => true } {
+            for &(d, off, cl, modified) in &st.copies {
+                // Same place, or places that cannot be related: length decides.
+                if cl == l && at.minus(d).map_or(true, |rel| rel == 0) {
+                    // Still analysed as copied — the best available reading —
+                    // but a modified copy may not be what is deployed.
                     self.deploys.insert((off, l));
+                    if modified {
+                        let slot = self.gaps.entry((mem, len)).or_insert(GapReason::Modified);
+                        *slot = (*slot).min(GapReason::Modified);
+                    }
                     explained = true;
                 }
             }
@@ -665,8 +827,9 @@ impl<'a> Interp<'a> {
             return;
         }
         let chunked = match (mem, len) {
-            (Some(m), Some(l)) => st.copies.iter().any(|(d, _, cl)| {
-                d.is_some_and(|d| d < m.saturating_add(l) && m < d.saturating_add(*cl))
+            (Some(m), Some(l)) => st.copies.iter().any(|(d, _, cl, _)| match d {
+                Mem::Abs(d) => *d < m.saturating_add(l) && m < d.saturating_add(*cl),
+                _ => false,
             }),
             _ => false,
         };
@@ -753,9 +916,10 @@ impl<'a> Interp<'a> {
                 match op {
                     // ── stack movement: never a "use" ───────────────────
                     0x5f => st.stack.push(V::Const(0)),
-                    0x60..=0x7f => st.stack.push(match (ins.truncated, ins.imm_u256) {
-                        (false, Some(n)) => V::Const(n),
-                        _                => V::Unknown,
+                    0x60..=0x7f => st.stack.push(match (ins.truncated, ins.imm_u256, &ins.imm) {
+                        (false, Some(n), _)        => V::Const(n),
+                        (false, None, Some(hex))   => V::Word(word_key(hex)),
+                        _                          => V::Unknown,
                     }),
                     0x80..=0x8f => {
                         let n = (op - 0x7f) as usize;
@@ -827,10 +991,10 @@ impl<'a> Interp<'a> {
                     }
 
                     // ── storage reads: remember constant slots checked ──
-                    0x54 => {
+                    0x54 | 0x5c => {                                // SLOAD, TLOAD
                         let key = st.pop();
                         st.consume(key);
-                        if let V::Const(k) = key {
+                        if let Some(k) = slot_of(key, op == 0x5c) {
                             if st.sloaded.len() < MAX_PRE_SLOTS {
                                 insert_sorted(&mut st.sloaded, k);
                             }
@@ -839,7 +1003,12 @@ impl<'a> Interp<'a> {
                     }
 
                     // ── storage writes ──────────────────────────────────
-                    0x55 => {
+                    //
+                    // TSTORE counts like SSTORE: transient storage lives for
+                    // the whole transaction, so a re-entrant call sees a
+                    // value written after the call as stale just the same.
+                    0x55 | 0x5d => {
+                        let transient = op == 0x5d;
                         let key = st.pop();
                         let val = st.pop();
                         st.consume(key);
@@ -851,7 +1020,7 @@ impl<'a> Interp<'a> {
                                 // `require(status != ENTERED); status = ENTERED`
                                 // shape. Computed values (balances, totals)
                                 // never qualify.
-                                if let (V::Const(k), V::Const(v)) = (key, val) {
+                                if let (Some(k), V::Const(v)) = (slot_of(key, transient), val) {
                                     if st.sloaded.binary_search(&k).is_ok() {
                                         st.pre_slots.retain(|(slot, _)| *slot != k);
                                         if st.pre_slots.len() < MAX_PRE_SLOTS {
@@ -867,8 +1036,8 @@ impl<'a> Interp<'a> {
                                 // after the call — a computed value, the same
                                 // value again, an unchecked slot — is a state
                                 // update after an interaction.
-                                let guard_restore = match (key, val) {
-                                    (V::Const(k), V::Const(v)) => st.pre_slots.iter()
+                                let guard_restore = match (slot_of(key, transient), val) {
+                                    (Some(k), V::Const(v)) => st.pre_slots.iter()
                                         .any(|(slot, before)| *slot == k && *before != v),
                                     _ => false,
                                 };
@@ -932,7 +1101,11 @@ impl<'a> Interp<'a> {
                         // make external calls of its own. STATICCALL's callee
                         // can re-enter only read-only, so it cannot act on the
                         // stale state by writing.
-                        if matches!(op, 0xf1 | 0xf2 | 0xf4) && !stipend {
+                        // The stipend rules out re-entry that writes storage
+                        // (SSTORE needs more than 2300 gas left) but not a
+                        // TSTORE, which costs 100. In code that uses
+                        // transient storage, a stipend call is an interaction.
+                        if matches!(op, 0xf1 | 0xf2 | 0xf4) && (!stipend || self.has_tstore) {
                             if st.interactions.binary_search(&id).is_ok() {
                                 insert_sorted(&mut st.sticky, id);
                             }
@@ -1053,6 +1226,15 @@ impl<'a> Interp<'a> {
                         if val == V::Calldata && !is_low_memory(off) {
                             st.mem_tainted = true;
                         }
+                        if !st.copies.is_empty() {
+                            let width = if op == 0x52 { 32 } else { 1 };
+                            let masks = &mut self.operand_masks;
+                            let code = &self.code;
+                            st.patch(off, width, &mut |code_off, len, at| {
+                                operand_mask(masks, code, code_off, len)
+                                    .get(at as usize).copied().unwrap_or(false)
+                            });
+                        }
                     }
                     0x39 => {                                       // CODECOPY
                         let dest = st.pop();
@@ -1063,9 +1245,8 @@ impl<'a> Interp<'a> {
                         }
                         st.overwrite(dest, len);
                         if let (V::Const(o), V::Const(l)) = (src, len) {
-                            let mem = match dest { V::Const(m) => Some(m), _ => None };
                             if st.copies.len() < MAX_COPIES_PER_PATH {
-                                insert_sorted(&mut st.copies, (mem, o, l));
+                                insert_sorted(&mut st.copies, (mem_of(dest), o, l, false));
                             }
                         }
                     }
@@ -1099,6 +1280,8 @@ impl<'a> Interp<'a> {
                         st.consume(off);
                         let out = if st.mem_tainted && !is_low_memory(off) {
                             V::Calldata
+                        } else if off == V::Const(0x40) && !st.read_calldata {
+                            V::Ptr(st.pc as u32, 0)          // the free-memory pointer
                         } else {
                             V::Unknown
                         };
@@ -1134,6 +1317,33 @@ impl<'a> Interp<'a> {
                         let args: Vec<V> = (0..o.stack_in.max(0)).map(|_| st.pop()).collect();
                         let tainted = args.contains(&V::Calldata);
                         let fallback = if tainted { V::Calldata } else { V::Unknown };
+                        // ADD keeps two things exact, neither able to mint an
+                        // unbounded run of new values in a loop: x + 0 is x
+                        // (legacy constructors address immutables as
+                        // `add(0, k)`), and a free-memory pointer plus a
+                        // constant stays symbolic while it lands inside a copy
+                        // on this path (via-IR's `add(p, k)`).
+                        if op == 0x01 {
+                            let special = match (args[0], args[1]) {
+                                (V::Const(0), x) | (x, V::Const(0)) if !matches!(x, V::Call(..)) => Some(x),
+                                (V::Ptr(id, k), V::Const(c)) | (V::Const(c), V::Ptr(id, k)) => {
+                                    let target = k.saturating_add(c);
+                                    let inside = st.copies.iter().any(|(d, _, len, _)| matches!(d,
+                                        Mem::Sym(j, base) if *j == id && target >= *base && target - base < *len));
+                                    Some(if inside { V::Ptr(id, target) } else { V::Unknown })
+                                }
+                                _ => None,
+                            };
+                            if let Some(v) = special {
+                                st.stack.push(v);
+                                st.pc += 1;
+                                if st.pc < self.dis.instructions.len() && self.dis.instructions[st.pc].opcode == 0x5b {
+                                    work.push(st);
+                                    continue 'paths;
+                                }
+                                continue;
+                            }
+                        }
                         // Pure arithmetic and bitwise ops carry a call's success
                         // flag through; anything else (a store, a hash, a log, a
                         // call argument) is where the flag gets used.
@@ -1199,6 +1409,9 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         complete: true,
         deploys: FxHashSet::default(),
         gaps: FxHashMap::default(),
+        code: code.clone(),
+        has_tstore: dis.instructions.iter().any(|i| i.opcode == 0x5d),
+        operand_masks: FxHashMap::default(),
     };
     if n_ins > 0 {
         it.run();
@@ -1302,15 +1515,15 @@ mod tests {
         let variants: Vec<(&str, fn(&mut State))> = vec![
             ("stack",         |s| s.stack.push(V::Unknown)),
             ("interactions",  |s| s.interactions.push(0)),
-            ("pre_slots",     |s| s.pre_slots.push((0, 0))),
-            ("sloaded",       |s| s.sloaded.push(0)),
+            ("pre_slots",     |s| s.pre_slots.push(((0, 0), 0))),
+            ("sloaded",       |s| s.sloaded.push((0, 0))),
             ("executed",      |s| s.executed.push(0)),
             ("used",          |s| s.used.push(0)),
             ("mem_tainted",   |s| s.mem_tainted = true),
             ("read_calldata", |s| s.read_calldata = true),
             ("pending",       |s| s.pending.push((0, 0))),
             ("sticky",        |s| s.sticky.push(0)),
-            ("copies",        |s| s.copies.push((None, 0, 0))),
+            ("copies",        |s| s.copies.push((Mem::Unknown, 0, 0, false))),
             ("orphaned",      |s| s.orphaned.push(0)),
         ];
         for (name, change) in variants {

@@ -1263,6 +1263,10 @@ fn compiled_fixtures_have_no_unanalysed_deploys() {
         ("destructible.runtime", include_str!("fixtures/destructible.runtime.hex")),
         ("gas_limited_value_call.runtime", include_str!("fixtures/gas_limited_value_call.runtime.hex")),
         ("hinsdale_receiver.runtime", include_str!("fixtures/hinsdale_receiver.runtime.hex")),
+        ("array_ctor_legacy.init", include_str!("fixtures/array_ctor_legacy.init.hex")),
+        ("array_ctor_via_ir.init", include_str!("fixtures/array_ctor_via_ir.init.hex")),
+        ("immutables_legacy.init", include_str!("fixtures/immutables_legacy.init.hex")),
+        ("immutables_via_ir.init", include_str!("fixtures/immutables_via_ir.init.hex")),
         ("reentrant_vault.init", include_str!("fixtures/reentrant_vault.init.hex")),
         ("reentrant_vault.runtime", include_str!("fixtures/reentrant_vault.runtime.hex")),
         ("timestamp_gate.runtime", include_str!("fixtures/timestamp_gate.runtime.hex")),
@@ -1811,4 +1815,257 @@ fn every_copy_that_could_fill_an_unknown_interval_is_analysed() {
         .byte 0x33ff
     ");
     assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}
+
+// ── Regressions from the thirteenth Codex review ──────────────────────────
+
+/// Codex: an MSTORE over a copied runtime was ignored, so copying STOP; STOP
+/// and patching in CALLER; SELFDESTRUCT read as a complete analysis of the
+/// harmless original.
+#[test]
+fn patching_opcodes_into_a_copied_runtime_is_reported() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH runtime
+        PUSH0
+        CODECOPY            ; STOP; STOP → memory 0
+        PUSH32 0x33ff000000000000000000000000000000000000000000000000000000000000
+        PUSH0
+        MSTORE              ; overwrite both opcodes
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x0000
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete);
+}
+
+/// Control: solc fills an immutable by writing exactly over a PUSH32
+/// operand of the copied runtime. Instructions are unchanged, so the copy
+/// is still what is analysed, completely.
+#[test]
+fn filling_an_immutable_keeps_the_copy_analysed() {
+    // runtime: PUSH32 <placeholder>; POP; STOP  — 35 bytes, operand at 1..33
+    let r = report_asm(&format!("
+        PUSH1 0x23
+        PUSH runtime
+        PUSH0
+        CODECOPY
+        CALLER
+        PUSH1 0x01
+        MSTORE              ; the immutable's value over the operand
+        PUSH1 0x23
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x7f{}5000
+    ", "00".repeat(32)));
+    assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+}
+
+/// An MSTORE8 onto an opcode byte changes an instruction.
+#[test]
+fn a_single_byte_written_onto_an_opcode_is_reported() {
+    let r = report_asm(&format!("
+        PUSH1 0x23
+        PUSH runtime
+        PUSH0
+        CODECOPY
+        PUSH1 0xff
+        PUSH1 0x21
+        MSTORE8             ; byte 0x21 is POP: now SELFDESTRUCT
+        PUSH1 0x23
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x7f{}5000
+    ", "00".repeat(32)));
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+}
+
+/// Codex: a bulk write to an unknown place after the copy may have replaced
+/// it, but the copy was still taken as the deployed runtime, completely.
+#[test]
+fn a_bulk_write_to_an_unknown_place_after_the_copy_is_reported() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH runtime
+        PUSH0
+        CODECOPY
+        RETURNDATASIZE
+        PUSH0
+        PUSH1 0x40
+        MLOAD
+        RETURNDATACOPY      ; destination unknown
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x0000
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete);
+}
+
+/// Control: a copy to the free-memory pointer is not touched by writes to
+/// the scratch space or the pointer below 0x80 — the via-IR shape.
+#[test]
+fn low_memory_writes_do_not_touch_a_free_pointer_copy() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH runtime
+        PUSH1 0x40
+        MLOAD
+        CODECOPY            ; to the free-memory pointer
+        PUSH1 0xa0
+        PUSH1 0x40
+        MSTORE              ; bump the pointer
+        PUSH1 0x02
+        PUSH1 0x40
+        MLOAD
+        RETURN
+    runtime:
+        .byte 0x0000
+    ");
+    assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+}
+
+/// Codex: TSTORE after an external call fell through the generic handler,
+/// so a post-call transient update — visible to a re-entrant call for the
+/// rest of the transaction — went unreported.
+#[test]
+fn transient_write_after_a_call_is_reentrancy() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH0
+        CALLDATALOAD
+        PUSH0
+        TSTORE
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+    let f = r.findings.iter().find(|f| f.pattern == "SSTORE_AFTER_CALL").unwrap();
+    assert!(f.title.contains("TSTORE"), "{}", f.title);
+}
+
+/// Control: OpenZeppelin's ReentrancyGuardTransient — TLOAD the keccak slot,
+/// require not entered, TSTORE 1, call, TSTORE 0 — is a guard release.
+#[test]
+fn releasing_a_transient_guard_is_not_reentrancy() {
+    let slot = "0x9b779b17422d0df92223018b32b4d1fa46e071723d6817e2486d003becc55f00";
+    let r = report_asm(&format!("
+        PUSH32 {slot}
+        TLOAD
+        PUSH fail
+        JUMPI               ; already entered → revert
+        PUSH1 0x01
+        PUSH32 {slot}
+        TSTORE              ; entered
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH32 {slot}
+        TSTORE              ; released
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Transient and persistent storage are separate: a TSTORE "guard" at slot 2
+/// does not excuse an SSTORE to slot 2 after the call.
+#[test]
+fn a_transient_guard_does_not_excuse_a_storage_write_at_the_same_slot() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        TLOAD
+        PUSH fail
+        JUMPI
+        PUSH1 0x01
+        PUSH1 0x02
+        TSTORE
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH1 0x02
+        SSTORE              ; storage slot 2, not the transient guard
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// A 2300-gas stipend rules out re-entry that writes storage, not re-entry
+/// that writes transient storage (TSTORE costs 100). In code that uses
+/// TSTORE, a stipend call is an interaction.
+#[test]
+fn stipend_call_can_reenter_when_the_code_uses_tstore() {
+    let r = report_asm(&format!("
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        CALLER
+        PUSH2 0x08fc        ; 2300 gas
+        CALL
+        {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    other:
+        JUMPDEST
+        PUSH1 0x01
+        PUSH0
+        TSTORE              ; transient storage used elsewhere
+        STOP
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Real solc 0.8.26 (optimizer on, 200 runs, cancun) init code, both
+/// codegens, for contracts with immutables. Filling an immutable writes over
+/// the copied runtime with MSTORE — legacy at `add(0, k)`, via-IR at
+/// `add(p, k)` from the free-memory pointer — and must neither hide the
+/// runtime's findings nor make coverage incomplete.
+///
+///   contract Imm {
+///       address public immutable owner;
+///       uint256 public immutable fee;
+///       constructor(uint256 f) { owner = msg.sender; fee = f; }
+///       function kill() external { require(msg.sender == owner); selfdestruct(payable(owner)); }
+///   }
+///
+///   contract Arr {        // also ABI-decodes a dynamic array in a loop
+///       address public immutable owner;
+///       uint256[] public xs;
+///       constructor(uint256[] memory a, string memory name) {
+///           owner = msg.sender;
+///           for (uint256 i = 0; i < a.length; i++) xs.push(a[i] * 2);
+///           emit Named(name);
+///       }
+///       event Named(string);
+///       function pay(address to) external {
+///           (bool ok,) = to.call{value: 1}(""); require(ok); xs.push(1);
+///       }
+///   }
+#[test]
+fn solc_constructors_filling_immutables_stay_complete() {
+    for (name, hex_text, expect) in [
+        ("Imm legacy", include_str!("fixtures/immutables_legacy.init.hex"), "SELFDESTRUCT"),
+        ("Imm via-IR", include_str!("fixtures/immutables_via_ir.init.hex"), "SELFDESTRUCT"),
+        ("Arr legacy", include_str!("fixtures/array_ctor_legacy.init.hex"), "SSTORE_AFTER_CALL"),
+        ("Arr via-IR", include_str!("fixtures/array_ctor_via_ir.init.hex"), "SSTORE_AFTER_CALL"),
+    ] {
+        let r = report_hex(hex_text);
+        assert!(has(&r, expect), "{name}: runtime finding lost: {:?}", patterns(&r));
+        assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "{name}: got {:?}", patterns(&r));
+        assert!(r.dataflow_complete, "{name}: coverage incomplete");
+    }
 }

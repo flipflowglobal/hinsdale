@@ -269,11 +269,21 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
         } else {
             "external call"
         };
+        // TSTORE is reported under the same pattern: transient state is just
+        // as visible to a re-entrant call for the rest of the transaction.
+        let transient = disasm.instructions
+            .binary_search_by_key(&sstore, |i| i.offset)
+            .is_ok_and(|i| disasm.instructions[i].opcode == 0x5d);
+        let (title, write) = if transient {
+            ("Potential reentrancy: TSTORE after CALL", "Transient storage write")
+        } else {
+            ("Potential reentrancy: SSTORE after CALL", "Storage write")
+        };
         findings.push(finding(
             Severity::High,
-            "Potential reentrancy: SSTORE after CALL",
+            title,
             &format!(
-                "Storage write at 0x{sstore:04x} executes after the {what} at {list} on the same \
+                "{write} at 0x{sstore:04x} executes after the {what} at {list} on the same \
                  path, with enough gas forwarded to re-enter — state is updated after control has left \
                  the contract (violates checks-effects-interactions)"
             ),
@@ -388,6 +398,10 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
                 "on a path that never reads calldata, as init code does, and no copy of this code \
                  explains it — if this is a constructor, the runtime was built in memory or fetched \
                  from elsewhere".to_string(),
+            dataflow::GapReason::Modified =>
+                "copied from this code but then written over in memory — on an opcode rather \
+                 than PUSH data, or at a position that could not be resolved — before being \
+                 returned; it was analysed as copied, which may not be the code deployed".to_string(),
             dataflow::GapReason::Oversized => format!(
                 "copied from code offset 0x{:x}, running past the end of the code: too long to \
                  rebuild with its zero padding (over {} bytes)",
