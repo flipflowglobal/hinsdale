@@ -1037,3 +1037,69 @@ fn via_ir_constructor_shape_is_still_followed() {
     ");
     assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
 }
+
+// ── Regression from the seventh Codex review ──────────────────────────────
+
+/// Codex: a runtime copied in two chunks matched no single CODECOPY, so it
+/// was skipped while coverage read complete. Reconstructing arbitrary
+/// chunked copies is out of scope; the gap must at least be reported.
+#[test]
+fn runtime_assembled_from_chunks_is_reported_unanalysed() {
+    let r = report_asm("
+        PUSH1 0x01
+        PUSH lo
+        PUSH0
+        CODECOPY            ; byte 0 of the runtime
+        PUSH1 0x01
+        PUSH hi
+        PUSH1 0x01
+        CODECOPY            ; byte 1 of the runtime
+        PUSH1 0x02
+        PUSH0
+        RETURN              ; return both: CALLER SELFDESTRUCT
+    lo:
+        .byte 0x33
+    hi:
+        .byte 0xff
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete, "an unanalysed runtime is incomplete coverage");
+}
+
+/// Control: an ordinary function return — memory written by MSTORE, no
+/// CODECOPY — is not deployed code and must not trip the warning.
+#[test]
+fn ordinary_return_is_not_unanalysed_deployed_code() {
+    let r = report_asm("
+        PUSH1 0x2a
+        PUSH0
+        MSTORE
+        PUSH1 0x20
+        PUSH0
+        RETURN
+    ");
+    assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+}
+
+/// Control: a CODECOPY elsewhere in memory doesn't make an unrelated RETURN
+/// "deployed code" — only a copy overlapping the returned interval does.
+#[test]
+fn codecopy_to_unrelated_memory_does_not_flag_a_return() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH table
+        PUSH2 0x0200
+        CODECOPY            ; a data table → memory 0x200
+        PUSH1 0x2a
+        PUSH0
+        MSTORE
+        PUSH1 0x20
+        PUSH0
+        RETURN              ; returns memory 0..0x20: no overlap with 0x200
+    table:
+        .byte 0xaabb
+    ");
+    assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+}

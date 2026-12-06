@@ -203,7 +203,10 @@ addresses on the stack so internal-function returns resolve:
   copies its runtime out of its own code with `CODECOPY` and hands it back
   with `RETURN` from the same memory — the offsets must agree when both are
   constant; via-IR constructors copy to the free-memory pointer, so there
-  length alone decides. To the constructor that runtime is data. Each deployed
+  length alone decides. A runtime assembled from several copies matches no
+  single one and isn't reconstructed; it is reported as
+  `DEPLOYED_NOT_ANALYZED` rather than silently skipped. To the constructor
+  that runtime is data. Each deployed
   region is analysed as its own contract and its findings reported at their
   offsets within the input, so init code and runtime report the same issues.
 - **Stack underflow halts the path**, as it does in the EVM, so code after an
@@ -374,7 +377,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (109)
+cargo test                          # Rust: assembler, detectors, selectors (112)
 python3 python/test_hinsdale.py     # Python wrapper (8)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

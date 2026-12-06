@@ -140,6 +140,11 @@ pub struct Facts {
     /// constructor does. To the constructor they are data, so liveness
     /// excludes them; the security pass analyses each as its own contract.
     pub deployed:         Vec<(usize, usize)>,
+    /// Returned memory (offset, length) that CODECOPY writes into but no
+    /// single copy matches — say, a runtime assembled from several chunks.
+    /// Its bytes are not reconstructed, so it is reported as unanalysed
+    /// rather than silently skipped.
+    pub unanalysed_deploys: Vec<(usize, usize)>,
 }
 
 impl Facts {
@@ -885,8 +890,25 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     deployed.sort_unstable();
     deployed.dedup();
 
+    // A constant RETURN interval that CODECOPY partly fills, with no single
+    // copy matching it, hands back code assembled some other way. No compiler
+    // emits that shape and its bytes are not reconstructed here; say so.
+    let mut unanalysed_deploys: Vec<(usize, usize)> = it.returns.iter()
+        .filter_map(|(mem, len)| mem.map(|m| (m, *len)))
+        .filter(|(_, len)| *len > 0)
+        .filter(|(m, len)| !it.codecopies.iter().any(|(d, _, cl)| {
+            cl == len && d.map_or(true, |d| d == *m)
+        }))
+        .filter(|(m, len)| it.codecopies.iter().any(|(d, _, cl)| {
+            d.is_some_and(|d| d < m.saturating_add(*len) && *m < d.saturating_add(*cl))
+        }))
+        .map(|(m, len)| (m as usize, len as usize))
+        .collect();
+    unanalysed_deploys.sort_unstable();
+
     Facts {
         deployed,
+        unanalysed_deploys,
         live: if exact { it.reached.clone() } else { linear_live(dis, metadata_start) },
         metadata_start,
         calls: it.calls,
