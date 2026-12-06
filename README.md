@@ -168,20 +168,29 @@ addresses on the stack so internal-function returns resolve:
 
 - **Reentrancy** — a storage write that executes after a gas-forwarding
   external call *on the same path*. Not flagged: calls limited to the 2300-gas
-  stipend (including solc's `transfer` encoding), and writes that only release
-  a reentrancy guard taken before the call. A write to any other slot after
-  the call is still flagged, guard or not.
-- **Unchecked call return** — the success flag is discarded on every path
-  without ever feeding a branch, comparison, store or return.
-- **Coverage is reported, not assumed.** If exploration loses a path (an
-  unresolvable jump, a state cap), the report says so with a
-  `DATAFLOW_INCOMPLETE` finding and `dataflow_complete: false`. An absence of
-  findings is only meaningful when coverage is complete.
+  stipend (including solc's `transfer` encoding), and the release of a proven
+  reentrancy guard — a constant slot that was read, then set to a constant
+  before the call, and set to a *different* constant after it. Anything else
+  written after the call is flagged: a computed value, the same constant again,
+  or any slot without that check-then-set evidence.
+- **Unchecked call return** — some path executes the call and ends
+  successfully without the success flag ever feeding a branch, comparison,
+  store or return. Tracked per path, so checking the flag on one branch does
+  not hide ignoring it on another. Paths that revert don't count: the revert
+  undoes the ignored failure.
+- **Coverage is reported, not assumed.** Any unresolvable jump or exhausted
+  state budget produces a `DATAFLOW_INCOMPLETE` finding and
+  `dataflow_complete: false`. An absence of findings is only meaningful when
+  coverage is complete.
 
-Only bytes that can execute are analyzed. Code after a terminator with no
-JUMPDEST to enter it is data, and the compiler's CBOR metadata tail is
-excluded — unless control flow actually jumps into it, so code hidden in fake
-"metadata" is still seen.
+Only bytes that can execute are analyzed. When exploration is complete with
+every jump resolved, that is exactly the set of instructions the interpreter
+reached, so a block no jump can enter stays dead even if it starts with a
+JUMPDEST. Otherwise any JUMPDEST might be a computed jump's target, and the
+analysis falls back to "code after a terminator is dead until the next
+JUMPDEST". The compiler's CBOR metadata tail is excluded only when control flow
+provably never enters it — so code hidden in fake "metadata", whether reached
+by a constant jump or a computed one, is still seen.
 
 Pattern checks over executable bytes:
 
@@ -334,7 +343,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (70)
+cargo test                          # Rust: assembler, detectors, selectors (80)
 python3 python/test_hinsdale.py     # Python wrapper (8)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

@@ -77,12 +77,13 @@ pub struct CallFact {
     pub opcode:   u8,
     /// The interpreter reached this instruction on at least one path.
     pub reached:  bool,
-    /// The success flag was consumed by something other than POP/DUP/SWAP —
-    /// a branch, a comparison, a store, a return.
-    pub used:     bool,
-    /// The flag was still live when exploration lost track of the path
-    /// (unresolved jump, state cap). Its fate is unknown, so it is not flagged.
-    pub escaped:  bool,
+    /// Some complete path executed this call and ended successfully (STOP,
+    /// RETURN, SELFDESTRUCT, or running off the end) without its success
+    /// flag ever being consumed by anything but POP/DUP/SWAP. Tracked per
+    /// path: a check on one branch does not excuse a discard on another.
+    /// Reverting paths don't count — the revert undoes the ignored failure —
+    /// and neither do paths exploration lost, whose ending is unknown.
+    pub discarded: bool,
     /// Every reaching path passed at most the 2300-gas stipend.
     pub stipend_only: bool,
     /// The call target derives from calldata on some reaching path.
@@ -204,7 +205,15 @@ struct State {
     pc:         usize,          // instruction index
     stack:      Vec<V>,
     after_call: Option<u16>,    // most recent re-entrant call on this path
-    pre_slots:  Vec<u64>,       // constant keys SSTOREd before that call
+    /// Guard candidates: (slot, value) constant writes made before any
+    /// re-entrant call, to a constant slot this path had already SLOADed.
+    pre_slots:  Vec<(u64, u64)>,
+    /// Constant slots SLOADed on this path (the guard's entry check).
+    sloaded:    Vec<u64>,
+    /// External calls executed on this path, and those whose success flag
+    /// this path consumed. Sorted, deduplicated.
+    executed:   Vec<u16>,
+    used:       Vec<u16>,
 }
 
 impl State {
@@ -213,11 +222,28 @@ impl State {
         self.stack.hash(&mut h);
         self.after_call.hash(&mut h);
         self.pre_slots.hash(&mut h);
+        self.sloaded.hash(&mut h);
+        self.executed.hash(&mut h);
+        self.used.hash(&mut h);
         h.finish()
     }
 
     fn pop(&mut self) -> V {
         self.stack.pop().unwrap_or(V::Unknown)
+    }
+
+    /// A value consumed by anything other than POP/DUP/SWAP. If it is a call's
+    /// success flag, that call's result was used on this path.
+    fn consume(&mut self, v: V) {
+        if let V::Call(id) = v {
+            insert_sorted(&mut self.used, id);
+        }
+    }
+}
+
+fn insert_sorted<T: Ord + Copy>(set: &mut Vec<T>, x: T) {
+    if let Err(at) = set.binary_search(&x) {
+        set.insert(at, x);
     }
 }
 
@@ -234,16 +260,12 @@ struct Interp<'a> {
 }
 
 impl<'a> Interp<'a> {
-    fn consume(&mut self, v: V) {
-        if let V::Call(id) = v {
-            self.calls[id as usize].used = true;
-        }
-    }
-
-    fn escape(&mut self, st: &State) {
-        for v in &st.stack {
-            if let V::Call(id) = v {
-                self.calls[*id as usize].escaped = true;
+    /// A path ended successfully: any call it executed without using the
+    /// result was, on this path, a silently ignored failure.
+    fn finish_path(&mut self, st: &State) {
+        for id in &st.executed {
+            if st.used.binary_search(id).is_err() {
+                self.calls[*id as usize].discarded = true;
             }
         }
     }
@@ -260,6 +282,7 @@ impl<'a> Interp<'a> {
         let mut seen: FxHashMap<usize, FxHashSet<u64>> = FxHashMap::default();
         let mut work: Vec<State> = vec![State {
             pc: 0, stack: Vec::new(), after_call: None, pre_slots: Vec::new(),
+            sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
         }];
         let mut steps = 0usize;
 
@@ -271,18 +294,17 @@ impl<'a> Interp<'a> {
             }
             if at.len() > MAX_STATES_PER_PC {
                 self.complete = false;
-                self.escape(&st);
                 continue;
             }
 
             loop {
                 if st.pc >= self.dis.instructions.len() {
-                    continue 'paths;                 // ran off the end: STOP
+                    self.finish_path(&st);           // ran off the end: STOP
+                    continue 'paths;
                 }
                 steps += 1;
                 if steps > MAX_STEPS || st.stack.len() > MAX_STACK {
                     self.complete = false;
-                    self.escape(&st);
                     continue 'paths;
                 }
 
@@ -320,7 +342,7 @@ impl<'a> Interp<'a> {
                     0x5a => st.stack.push(V::Gas),
                     0x35 => {
                         let off = st.pop();
-                        self.consume(off);
+                        st.consume(off);
                         st.stack.push(V::Calldata);
                     }
 
@@ -329,7 +351,7 @@ impl<'a> Interp<'a> {
                         let k = lookup(op).stack_in as usize;
                         for _ in 0..k {
                             let v = st.pop();
-                            self.consume(v);
+                            st.consume(v);
                         }
                         st.stack.push(V::Le(1));
                     }
@@ -338,8 +360,8 @@ impl<'a> Interp<'a> {
                     0x02 | 0x16 => {
                         let a = st.pop();
                         let b = st.pop();
-                        self.consume(a);
-                        self.consume(b);
+                        st.consume(a);
+                        st.consume(b);
                         let out = if a == V::Calldata || b == V::Calldata {
                             V::Calldata
                         } else if op == 0x02 {
@@ -357,26 +379,52 @@ impl<'a> Interp<'a> {
                         st.stack.push(out);
                     }
 
+                    // ── storage reads: remember constant slots checked ──
+                    0x54 => {
+                        let key = st.pop();
+                        st.consume(key);
+                        if let V::Const(k) = key {
+                            if st.sloaded.len() < MAX_PRE_SLOTS {
+                                insert_sorted(&mut st.sloaded, k);
+                            }
+                        }
+                        st.stack.push(V::Unknown);
+                    }
+
                     // ── storage writes ──────────────────────────────────
                     0x55 => {
                         let key = st.pop();
                         let val = st.pop();
-                        self.consume(key);
-                        self.consume(val);
+                        st.consume(key);
+                        st.consume(val);
                         match st.after_call {
                             None => {
-                                if let V::Const(k) = key {
-                                    if !st.pre_slots.contains(&k) && st.pre_slots.len() < MAX_PRE_SLOTS {
-                                        st.pre_slots.push(k);
-                                        st.pre_slots.sort_unstable();
+                                // A guard candidate: a constant written to a
+                                // constant slot this path already read — the
+                                // `require(status != ENTERED); status = ENTERED`
+                                // shape. Computed values (balances, totals)
+                                // never qualify.
+                                if let (V::Const(k), V::Const(v)) = (key, val) {
+                                    if st.sloaded.binary_search(&k).is_ok() {
+                                        st.pre_slots.retain(|(slot, _)| *slot != k);
+                                        if st.pre_slots.len() < MAX_PRE_SLOTS {
+                                            st.pre_slots.push((k, v));
+                                            st.pre_slots.sort_unstable();
+                                        }
                                     }
                                 }
                             }
                             Some(cid) => {
-                                // Writing back a constant slot already written
-                                // before the call on this path is a reentrancy
-                                // guard being released, not a CEI violation.
-                                let guard_restore = matches!(key, V::Const(k) if st.pre_slots.contains(&k));
+                                // A guard release writes a *different* constant
+                                // back to a guard-candidate slot. Anything else
+                                // after the call — a computed value, the same
+                                // value again, an unchecked slot — is a state
+                                // update after an interaction.
+                                let guard_restore = match (key, val) {
+                                    (V::Const(k), V::Const(v)) => st.pre_slots.iter()
+                                        .any(|(slot, before)| *slot == k && *before != v),
+                                    _ => false,
+                                };
                                 if !guard_restore {
                                     self.reentrancy.insert(ReentrancyFact {
                                         call_offset:   self.calls[cid as usize].offset,
@@ -393,11 +441,11 @@ impl<'a> Interp<'a> {
                         let argc = lookup(op).stack_in as usize;
                         let gas = st.pop();
                         let to  = st.pop();
-                        self.consume(gas);
-                        self.consume(to);
+                        st.consume(gas);
+                        st.consume(to);
                         for _ in 2..argc {
                             let v = st.pop();
-                            self.consume(v);
+                            st.consume(v);
                         }
 
                         let fact = &mut self.calls[id as usize];
@@ -419,6 +467,7 @@ impl<'a> Interp<'a> {
                         if matches!(op, 0xf1 | 0xf2) && !stipend {
                             st.after_call = Some(id);
                         }
+                        insert_sorted(&mut st.executed, id);
                         st.stack.push(V::Call(id));
                     }
 
@@ -432,7 +481,6 @@ impl<'a> Interp<'a> {
                             }
                             None => {
                                 self.unresolved += 1;
-                                self.escape(&st);
                             }
                         }
                         continue 'paths;
@@ -440,7 +488,7 @@ impl<'a> Interp<'a> {
                     0x57 => {
                         let target = st.pop();
                         let cond = st.pop();
-                        self.consume(cond);
+                        st.consume(cond);
 
                         let take   = !matches!(cond, V::Const(0));
                         let fall   = !matches!(cond, V::Const(c) if c != 0);
@@ -454,7 +502,6 @@ impl<'a> Interp<'a> {
                                 }
                                 None => {
                                     self.unresolved += 1;
-                                    self.escape(&st);
                                 }
                             }
                         }
@@ -471,7 +518,12 @@ impl<'a> Interp<'a> {
                         let k = lookup(op).stack_in.max(0) as usize;
                         for _ in 0..k {
                             let v = st.pop();
-                            self.consume(v);
+                            st.consume(v);
+                        }
+                        // STOP, RETURN and SELFDESTRUCT commit the path's
+                        // effects; REVERT and invalid opcodes roll them back.
+                        if matches!(op, 0x00 | 0xf3 | 0xff) {
+                            self.finish_path(&st);
                         }
                         continue 'paths;
                     }
@@ -485,7 +537,7 @@ impl<'a> Interp<'a> {
                             if v == V::Calldata {
                                 tainted = true;
                             }
-                            self.consume(v);
+                            st.consume(v);
                         }
                         let out = if tainted { V::Calldata } else { V::Unknown };
                         for _ in 0..o.stack_out.max(0) {
@@ -520,8 +572,8 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         if is_external_call(ins.opcode) && calls.len() < u16::MAX as usize {
             call_id.insert(i, calls.len() as u16);
             calls.push(CallFact {
-                offset: ins.offset, opcode: ins.opcode, reached: false, used: false,
-                escaped: false, stipend_only: false, target_from_calldata: false,
+                offset: ins.offset, opcode: ins.opcode, reached: false, discarded: false,
+                stipend_only: false, target_from_calldata: false,
             });
         }
     }
@@ -541,9 +593,16 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         it.run();
     }
 
-    // Exclude a metadata tail only if real control flow never enters it. A
-    // contract could plant a JUMPDEST in fake "metadata" and jump there to
-    // hide code from a scanner that blindly drops the tail.
+    // When exploration finished with every jump resolved, the interpreter's
+    // reached set IS the executable code under this abstraction: nothing can
+    // enter a block no explored jump targets. Otherwise an unresolved jump
+    // could land on any JUMPDEST, so fall back to the linear rule.
+    let exact = it.complete && it.unresolved == 0;
+
+    // Exclude a metadata tail only if control flow provably never enters it.
+    // A contract could plant a JUMPDEST in fake "metadata" and jump there —
+    // by a constant jump, or by a computed one the interpreter can't follow —
+    // to hide code from a scanner that blindly drops the tail.
     let mut metadata_start = find_metadata(&code);
     if let Some(m) = metadata_start {
         let entered = dis.instructions.iter().zip(&it.reached)
@@ -552,7 +611,8 @@ pub fn analyze(dis: &Disassembly) -> Facts {
             matches!(w[1].opcode, 0x56 | 0x57)
                 && w[0].imm_u256.is_some_and(|t| t as usize >= m && (t as usize) < code.len())
         });
-        if entered || targeted {
+        let enterable = !exact && dis.jumpdests.iter().any(|d| *d >= m);
+        if entered || targeted || enterable {
             metadata_start = None;
         }
     }
@@ -561,7 +621,7 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     reentrancy.sort_by_key(|r| (r.sstore_offset, r.call_offset));
 
     Facts {
-        live: linear_live(dis, metadata_start),
+        live: if exact { it.reached.clone() } else { linear_live(dis, metadata_start) },
         metadata_start,
         calls: it.calls,
         reentrancy,

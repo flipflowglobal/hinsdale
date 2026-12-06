@@ -260,21 +260,22 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
 
     // ── Unchecked return value ───────────────────────────────────────────
     //
-    // Flagged only when the interpreter reached the call and, on every path,
-    // its success flag was discarded without ever feeding a branch, a
-    // comparison, a store or a return. A flag that was still live when a
-    // path was lost is not flagged: its fate is unknown.
+    // Flagged when some complete path executes the call and ends successfully
+    // without its success flag ever feeding a branch, a comparison, a store
+    // or a return. Per path: checking the flag on one branch does not excuse
+    // ignoring it on another. Reverting paths and paths exploration lost are
+    // not counted — the first is harmless, the second unknown.
     for c in &facts.calls {
         let live = instrs.iter().position(|x| x.offset == c.offset)
             .is_some_and(|i| facts.live[i]);
-        if live && c.reached && !c.used && !c.escaped {
+        if live && c.reached && c.discarded {
             let mnemonic = crate::opcodes::lookup(c.opcode).mnemonic;
             findings.push(finding(
                 Severity::Medium,
                 "Unchecked CALL return value",
                 &format!(
-                    "Success flag of {mnemonic} at 0x{:04x} is discarded on every path — a failed call \
-                     is silently ignored",
+                    "Success flag of {mnemonic} at 0x{:04x} is discarded on at least one path that \
+                     completes successfully — a failed call is silently ignored there",
                     c.offset
                 ),
                 Some(c.offset),
@@ -292,7 +293,9 @@ pub fn analyze_security(disasm: &Disassembly) -> SecurityReport {
         .filter(|c| instrs.iter().position(|x| x.offset == c.offset).is_some_and(|i| facts.live[i]))
         .map(|c| c.offset)
         .collect();
-    if !unreached.is_empty() || !facts.complete {
+    // Any unresolved jump means some paths went unexplored, even when every
+    // call was reached on another path.
+    if !unreached.is_empty() || !facts.complete || facts.unresolved_jumps > 0 {
         let mut why = Vec::new();
         if !unreached.is_empty() {
             why.push(format!("{} external call(s) never reached by path exploration", unreached.len()));

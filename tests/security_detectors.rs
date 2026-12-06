@@ -146,20 +146,110 @@ fn write_before_call_is_not_reentrancy() {
     assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
 }
 
+/// The OpenZeppelin ReentrancyGuard shape: check the lock, take it, call,
+/// release it with a different constant.
+const TAKE_GUARD: &str = "
+    PUSH1 0x02
+    SLOAD               ; read the lock (slot 2) ...
+    PUSH1 0x02
+    EQ
+    PUSH fail
+    JUMPI               ; ... revert if already entered
+    PUSH1 0x02
+    PUSH1 0x02
+    SSTORE              ; lock = 2 (entered)
+";
+
 #[test]
 fn releasing_a_reentrancy_guard_is_not_reentrancy() {
     let r = report_asm(&format!("
-        PUSH1 0x02
-        PUSH1 0x02
-        SSTORE              ; lock = 2 (entered)
+        {TAKE_GUARD}
         {CALL_ALL_GAS} {REQUIRE_SUCCESS}
         PUSH1 0x01
         PUSH1 0x02
-        SSTORE              ; lock = 1 (released) — same constant slot
+        SSTORE              ; lock = 1 (released)
         STOP
         {FAIL_BLOCK}
     "));
     assert!(!has(&r, "SSTORE_AFTER_CALL"), "guard release flagged: {:?}", patterns(&r));
+}
+
+/// Codex: the exemption used to cover ANY constant slot written before and
+/// after the call. An ordinary state variable at a fixed slot, updated with
+/// computed values on both sides of the call, is a CEI violation.
+#[test]
+fn business_state_at_a_constant_slot_is_not_a_guard() {
+    let r = report_asm(&format!("
+        PUSH1 0x03
+        SLOAD
+        POP                 ; even with a read of slot 3 first ...
+        CALLVALUE
+        PUSH1 0x03
+        SSTORE              ; ... totals = msg.value  (computed, not a constant)
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH0
+        CALLDATALOAD
+        PUSH1 0x03
+        SSTORE              ; totals = <calldata> after the call
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "post-call business write excused: {:?}", patterns(&r));
+}
+
+/// A guard is taken by writing a *constant*. A computed write before the
+/// call followed by a constant one after (say, `status = msg.value` then
+/// `status = 1`) is ordinary state, not a lock, and stays flagged.
+#[test]
+fn computed_pre_call_write_is_not_a_guard() {
+    let r = report_asm(&format!("
+        PUSH1 0x03
+        SLOAD
+        POP                 ; slot 3 is read ...
+        CALLVALUE
+        PUSH1 0x03
+        SSTORE              ; ... then set to a computed value
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x03
+        SSTORE              ; constant after the call: still a CEI violation
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "computed write treated as a lock: {:?}", patterns(&r));
+}
+
+/// A guard is only "released" by writing a different constant back.
+/// Writing the same value again is not a release.
+#[test]
+fn rewriting_the_same_constant_is_not_a_guard_release() {
+    let r = report_asm(&format!("
+        {TAKE_GUARD}
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE              ; lock = 2 again — not a release
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Without the entry check there is no evidence of a guard at all.
+#[test]
+fn constant_writes_without_a_check_are_not_a_guard() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE              ; set, never read
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
 }
 
 /// A guard must not become a blanket excuse: writing any OTHER slot after the
@@ -347,4 +437,108 @@ fn unreachable_bytes_are_ignored() {
         SELFDESTRUCT        ; dead: nothing can reach it
     ");
     assert!(!has(&r, "SELFDESTRUCT"), "dead code reported: {:?}", patterns(&r));
+}
+
+
+// ── Regressions from the second Codex review ──────────────────────────────
+
+/// Codex: one shared "used" bit meant checking the flag on one branch hid
+/// ignoring it on another. Tracking is now per path.
+#[test]
+fn checked_on_one_path_does_not_hide_a_discard_on_another() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        PUSH0
+        CALLDATALOAD
+        PUSH skip
+        JUMPI               ; caller-chosen branch
+        {REQUIRE_SUCCESS}   ; this path checks the flag
+        STOP
+    skip:
+        JUMPDEST
+        POP                 ; this path throws it away
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "UNCHECKED_CALL"), "discard on one branch missed: {:?}", patterns(&r));
+}
+
+/// Ignoring the flag on a path that reverts anyway is harmless: the revert
+/// undoes everything, failed call included.
+#[test]
+fn discarding_on_a_reverting_path_is_not_flagged() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        POP
+        PUSH0
+        PUSH0
+        REVERT
+    "));
+    assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: a SELFDESTRUCT inside a CBOR-shaped tail, reachable only through a
+/// jump the interpreter cannot resolve, used to be stripped as metadata.
+#[test]
+fn computed_jump_keeps_a_fake_metadata_tail_visible() {
+    let r = report_asm("
+        PUSH0
+        CALLDATALOAD
+        JUMP                            ; target chosen by the caller
+        .byte 0xfe
+        .byte 0xa264697066735822        ; map(2), \"ipfs\", bytes(34)
+        .byte 0x1220
+        .byte 0x00000000000000000000
+        JUMPDEST
+        CALLER
+        SELFDESTRUCT
+        .byte 0x00000000000000000000000000000000000000
+        .byte 0x64736f6c6343000808
+        .byte 0x0033
+    ");
+    assert!(r.metadata_start.is_none(), "tail an unresolved jump may enter must not be stripped");
+    assert!(has(&r, "SELFDESTRUCT"), "hidden SELFDESTRUCT missed: {:?}", patterns(&r));
+}
+
+/// Codex: an unresolved jump means unexplored paths even when every call
+/// was reached, and must be reported as incomplete coverage.
+#[test]
+fn any_unresolved_jump_reports_incomplete_coverage() {
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH0
+        CALLDATALOAD
+        JUMP
+        {FAIL_BLOCK}
+    "));
+    assert!(r.unresolved_jumps > 0);
+    assert!(has(&r, "DATAFLOW_INCOMPLETE"), "got {:?}", patterns(&r));
+}
+
+/// Codex: a JUMPDEST after a terminator used to revive its block even when
+/// no jump in the contract could reach it.
+#[test]
+fn jumpdest_that_no_jump_reaches_stays_dead() {
+    let r = report_asm("
+        STOP
+        JUMPDEST
+        CALLER
+        SELFDESTRUCT
+    ");
+    assert!(!has(&r, "SELFDESTRUCT"), "unreachable block reported: {:?}", patterns(&r));
+}
+
+/// ...but the same block IS live when a jump the interpreter cannot resolve
+/// might land on it.
+#[test]
+fn jumpdest_behind_an_unresolved_jump_stays_live() {
+    let r = report_asm("
+        PUSH0
+        CALLDATALOAD
+        JUMP
+        JUMPDEST
+        CALLER
+        SELFDESTRUCT
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "possibly-reachable block dropped: {:?}", patterns(&r));
 }
