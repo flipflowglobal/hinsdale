@@ -1622,3 +1622,193 @@ fn an_earlier_result_kept_on_the_stack_and_checked_later_is_checked() {
     "));
     assert!(!has(&r, "UNCHECKED_CALL"), "got {:?}", patterns(&r));
 }
+
+// ── Regressions from the twelfth Codex review ─────────────────────────────
+
+/// Codex: `ok % 1` is 0 whatever the call did, but fell outside the table of
+/// known transforms and counted as a check. Transforms with a constant
+/// operand are now evaluated on both outcomes, so every constant result is
+/// caught, not only the listed ones.
+#[test]
+fn transforms_with_equal_results_on_both_outcomes_are_unchecked() {
+    for (name, transform) in [
+        ("ok % 1", "PUSH1 0x01\nSWAP1\nMOD"),
+        ("ok / 2", "PUSH1 0x02\nSWAP1\nDIV"),
+        ("ok >> 1", "PUSH1 0x01\nSHR"),
+        ("ok < 5", "PUSH1 0x05\nSWAP1\nLT"),
+        ("ok ** 0", "PUSH0\nSWAP1\nEXP"),
+        ("byte(0, ok)", "PUSH0\nBYTE"),
+        ("ok - 7", "PUSH1 0x07\nSWAP1\nSUB"),
+    ] {
+        let r = report_asm(&format!("
+            {CALL_ALL_GAS}
+            {transform}
+            PUSH fail
+            JUMPI
+            STOP
+            {FAIL_BLOCK}
+        "));
+        assert!(has(&r, "UNCHECKED_CALL"), "{name}: got {:?}", patterns(&r));
+    }
+}
+
+/// Controls: transforms whose results differ by outcome are still checks,
+/// whichever operand the flag is.
+#[test]
+fn evaluated_transforms_that_keep_the_outcome_are_checked() {
+    for (name, transform) in [
+        ("ok % 2", "PUSH1 0x02\nSWAP1\nMOD\nISZERO"),
+        ("ok < 1", "PUSH1 0x01\nSWAP1\nLT"),
+        ("1 - ok", "PUSH1 0x01\nSUB"),
+        ("ok << 3", "PUSH1 0x03\nSHL\nISZERO"),
+        ("byte(31, ok)", "PUSH1 0x1f\nBYTE\nISZERO"),
+        ("2 ** ok", "PUSH1 0x02\nEXP\nPUSH1 0x01\nEQ"),
+        ("ok * 3 == 0", "PUSH1 0x03\nMUL\nPUSH0\nEQ"),
+    ] {
+        let r = report_asm(&format!("
+            {CALL_ALL_GAS}
+            {transform}
+            PUSH fail
+            JUMPI
+            STOP
+            {FAIL_BLOCK}
+        "));
+        assert!(!has(&r, "UNCHECKED_CALL"), "{name}: got {:?}", patterns(&r));
+    }
+}
+
+/// Codex: with two equal-length copies to the same memory, RETURN matched
+/// the first remembered copy, not the one that overwrote it. Here the
+/// harmless first copy is overwritten by CALLER; SELFDESTRUCT.
+#[test]
+fn the_last_copy_into_returned_memory_is_the_one_analysed() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH harmless
+        PUSH0
+        CODECOPY
+        PUSH1 0x02
+        PUSH evil
+        PUSH0
+        CODECOPY            ; overwrites the first copy
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    harmless:
+        .byte 0x0000
+    evil:
+        .byte 0x33ff
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}
+
+/// An external bulk write over the copied runtime replaces it: what is
+/// returned is no longer this code, so it is a gap, not the stale copy.
+#[test]
+fn a_copy_overwritten_by_external_data_is_not_analysed_as_deployed() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH runtime
+        PUSH0
+        CODECOPY
+        PUSH1 0x02
+        PUSH0
+        PUSH0
+        CALLER
+        EXTCODECOPY         ; overwrite it with another contract's code
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x0000
+    ");
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete);
+}
+
+/// Codex: a copy from code offset 2^64 - 1 is a valid, zero-padded runtime,
+/// but computing its end overflowed and aborted the analysis.
+#[test]
+fn copy_from_the_largest_offset_does_not_overflow() {
+    let r = report_asm("
+        PUSH1 0x01
+        PUSH8 0xffffffffffffffff
+        PUSH0
+        CODECOPY
+        PUSH1 0x01
+        PUSH0
+        RETURN
+    ");
+    assert!(r.dataflow_complete);
+    assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+}
+
+/// Codex: growing the stack past 1024 items is an exceptional halt that
+/// reverts the frame, but it was treated as lost exploration, which commits
+/// pending writes — here a write after a call, then 1024 pushes.
+#[test]
+fn stack_overflow_reverts_pending_writes() {
+    let pushes = "PUSH0\n".repeat(1025);           // one past the limit
+    let r = report_asm(&format!("
+        {CALL_ALL_GAS}
+        POP
+        PUSH1 0x01
+        PUSH0
+        SSTORE              ; after the call
+        {pushes}
+        STOP
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete, "an overflow is a revert, not lost coverage");
+}
+
+/// Control: an overwritten copy is not analysed. Here the dangerous runtime
+/// is copied first and then overwritten by a harmless one.
+#[test]
+fn an_overwritten_copy_is_not_analysed() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH evil
+        PUSH0
+        CODECOPY
+        PUSH1 0x02
+        PUSH harmless
+        PUSH0
+        CODECOPY            ; overwrites CALLER; SELFDESTRUCT
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    harmless:
+        .byte 0x0000
+    evil:
+        .byte 0x33ff
+    ");
+    assert!(!has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}
+
+/// With memory offsets unknown (copies to the free-memory pointer), which
+/// copy landed last cannot be told, so every candidate is analysed.
+#[test]
+fn every_copy_that_could_fill_an_unknown_interval_is_analysed() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH harmless
+        PUSH1 0x40
+        MLOAD
+        CODECOPY            ; to the free-memory pointer
+        PUSH1 0x02
+        PUSH evil
+        PUSH1 0x40
+        MLOAD
+        CODECOPY            ; to the free-memory pointer again
+        PUSH1 0x02
+        PUSH1 0x40
+        MLOAD
+        RETURN
+    harmless:
+        .byte 0x0000
+    evil:
+        .byte 0x33ff
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}

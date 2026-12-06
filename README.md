@@ -195,7 +195,10 @@ addresses on the stack so internal-function returns resolve:
   successfully without the success flag ever reaching a branch, store, hash,
   log, call argument or return. Transforming the flag (`iszero(ok)`,
   `ok == 1`) carries it along rather than counting as a check, so
-  `CALL; ISZERO; POP` is unchecked. Tracked per path, so checking the flag on
+  `CALL; ISZERO; POP` is unchecked. With constant operands, a transformation
+  is evaluated on both outcomes: if the result is the same either way
+  (`ok | 1`, `ok % 1`), it examines nothing; a branch counts only if the
+  condition is zero on exactly one side. Tracked per path, so checking the flag on
   one branch does not hide ignoring it on another — and per execution, so in
   a loop one iteration's check does not excuse another's discard. Paths that revert don't
   count: the revert undoes the ignored failure.
@@ -209,7 +212,9 @@ addresses on the stack so internal-function returns resolve:
   copies its runtime out of its own code with `CODECOPY` and hands it back
   with `RETURN` from the same memory, on the same path — the offsets must
   agree when both are constant; via-IR constructors copy to the free-memory
-  pointer, so there length alone decides. A copy that runs past the end of
+  pointer, so there length alone decides. A copy overwritten by a later bulk
+  memory write is forgotten; when memory offsets are unknown and several
+  copies could fill the returned interval, each is analysed. A copy that runs past the end of
   the code is zero-padded, as `CODECOPY` does, and analysed padded. Returned bytes no single copy explains are not
   reconstructed — a runtime assembled from several copies, or one built
   with `MSTORE` or fetched with `EXTCODECOPY` on a path that never reads
@@ -219,8 +224,9 @@ addresses on the stack so internal-function returns resolve:
   that runtime is data. Each deployed
   region is analysed as its own contract and its findings reported at their
   offsets within the input, so init code and runtime report the same issues.
-- **Stack underflow halts the path**, as it does in the EVM, so code after an
-  underflow is never treated as reachable. So do `RJUMP`/`RJUMPI`/`RJUMPV`,
+- **Stack underflow and overflow halt the path**, as they do in the EVM, so
+  code after them is never treated as reachable, and writes before them are
+  rolled back with the frame. So do `RJUMP`/`RJUMPI`/`RJUMPV`,
   which exist only inside EOF containers and are undefined in legacy code.
 - **Coverage is reported, not assumed.** Any unresolvable jump or exhausted
   state budget produces a `DATAFLOW_INCOMPLETE` finding and
@@ -397,7 +403,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (140)
+cargo test                          # Rust: assembler, detectors, selectors (148)
 python3 python/test_hinsdale.py     # Python wrapper (11)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

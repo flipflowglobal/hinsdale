@@ -52,53 +52,158 @@ const STIPEND: u64 = 2300;
 /// Constant-key slots remembered as written before a call (guard detection).
 const MAX_PRE_SLOTS: usize = 8;
 
-/// What a call's success flag has been turned into. ISZERO flips it; any
-/// other transformation loses track of which way round it is.
+/// What a call's success flag has been turned into.
+///
+/// While both possible values are known — the flag is exactly 0 on failure
+/// and 1 on success — a transformation with constant operands is evaluated
+/// on each, so whether the result still distinguishes the outcomes is
+/// computed, not looked up: `ok % 1` and `ok | 1` give one value either way,
+/// `2 ** ok` gives 1 or 2. Anything that cannot be evaluated — a second
+/// unknown operand, an op outside `eval_binary` — becomes `Any`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pol {
-    /// nonzero ⇔ the call succeeded
-    Pos,
-    /// nonzero ⇔ the call failed (`iszero(ok)`)
-    Neg,
+    /// exactly (value if the call failed, value if it succeeded), in small
+    /// 256-bit two's complement. The flag itself is `Vals(0, 1)`.
+    Vals(i128, i128),
+    /// nonzero exactly on success, magnitude unknown (a created contract's
+    /// address). ISZERO turns it back into an exact pair.
+    PosNz,
     /// some other function of the flag; it may or may not distinguish the
     /// outcomes, so reaching a sink still counts as handling the result —
     /// guessing "no" would flag unusual but valid checks
     Any,
-    /// a constant: the same value whether the call succeeded or failed
-    /// (`ok | 1`, `ok * 0`). Branching on it, or storing it, examines nothing.
+    /// the same value whether the call succeeded or failed, value unknown
+    /// (`(ok | 1) + calldata`). Examines nothing wherever it goes.
     Lost,
 }
 
+/// The raw success flag.
+const POS: Pol = Pol::Vals(0, 1);
+
 impl Pol {
-    fn flip(self) -> Pol {
+    /// ISZERO: exact whatever the input's magnitude.
+    fn iszero(self) -> Pol {
         match self {
-            Pol::Pos => Pol::Neg,
-            Pol::Neg => Pol::Pos,
+            Pol::Vals(f, o) => Pol::Vals((f == 0) as i128, (o == 0) as i128),
+            Pol::PosNz => Pol::Vals(1, 0),
             other => other,
         }
     }
 
-    /// What `op` with one constant operand `c` does to a 0/1 success flag.
-    /// Unary ops pass `c = None`.
-    fn through(self, op: u8, c: Option<u64>) -> Pol {
-        match (op, c) {
-            (0x15, _)                        => self.flip(),  // ISZERO
-            (0x19, _)                        => Pol::Lost,    // NOT: ~0, ~1 both nonzero
-            (0x14, Some(1))                  => self,         // ok == 1
-            (0x14, Some(0))                  => self.flip(),  // ok == 0
-            (0x14, Some(_))                  => Pol::Lost,    // ok == c>1: always 0
-            (0x01 | 0x17 | 0x18, Some(0))    => self,         // + 0, | 0, ^ 0
-            (0x01 | 0x17, Some(_))           => Pol::Lost,    // + c, | c (c ≠ 0): always nonzero
-            (0x18, Some(1))                  => self.flip(),  // ^ 1
-            (0x18, Some(_))                  => Pol::Lost,    // ^ c (c > 1): always nonzero
-            (0x02, Some(0))                  => Pol::Lost,    // * 0
-            (0x02, Some(_))                  => self,         // * c: 0 or c
-            (0x16, Some(c)) if c & 1 == 1    => self,         // & odd: keeps bit 0
-            (0x16, Some(_))                  => Pol::Lost,    // & even: always 0
-            _ if self == Pol::Lost           => Pol::Lost,
-            _                                => Pol::Any,
+    /// Some(true): nonzero exactly when the call succeeded; Some(false):
+    /// exactly when it failed; None: truthiness says nothing definite.
+    fn truthiness(self) -> Option<bool> {
+        match self {
+            Pol::Vals(f, o) if (f == 0) != (o == 0) => Some(o != 0),
+            Pol::PosNz => Some(true),
+            _ => None,
         }
     }
+
+    /// Does branching on this examine the outcome? Unknown counts as yes.
+    fn informs_branch(self) -> bool {
+        match self {
+            Pol::Vals(f, o) => (f == 0) != (o == 0),
+            Pol::Lost => false,
+            _ => true,
+        }
+    }
+
+    /// Does storing, hashing or returning this hand on the outcome?
+    fn informs_value(self) -> bool {
+        match self {
+            Pol::Vals(f, o) => f != o,
+            Pol::Lost => false,
+            _ => true,
+        }
+    }
+
+    /// What `op` does to a value of this polarity. `args` are the op's
+    /// operands, top of stack first; `flag_at` is which of them is the flag.
+    fn through(self, op: u8, args: &[V], flag_at: usize) -> Pol {
+        if op == 0x15 {
+            return self.iszero();
+        }
+        let (on_fail, on_ok) = match self {
+            Pol::Vals(f, o) => (f, o),
+            Pol::Lost => return Pol::Lost,      // a function of a constant is constant
+            Pol::Any => return Pol::Any,
+            Pol::PosNz => {
+                // Only comparing with zero is exact for an unknown magnitude.
+                let other = args.iter().enumerate().find(|(i, _)| *i != flag_at).map(|(_, v)| *v);
+                return if op == 0x14 && other == Some(V::Const(0)) { self.iszero() } else { Pol::Any };
+            }
+        };
+        let eval = |x: i128| -> Option<i128> {
+            let mut vals = [0i128; 2];
+            for (i, v) in args.iter().enumerate() {
+                if i >= 2 {
+                    return None;                // ADDMOD, MULMOD: not evaluated
+                }
+                vals[i] = if i == flag_at {
+                    x
+                } else {
+                    match v { V::Const(c) => *c as i128, _ => return None }
+                };
+            }
+            if args.len() == 1 { eval_unary(op, vals[0]) } else { eval_binary(op, vals[0], vals[1]) }
+        };
+        match (eval(on_fail), eval(on_ok)) {
+            (Some(f), Some(o)) => Pol::Vals(f, o),
+            _ if on_fail == on_ok => Pol::Lost,
+            _ => Pol::Any,
+        }
+    }
+}
+
+/// Small 256-bit values as i128 two's complement: exact for ADD, SUB, MUL,
+/// AND, OR, XOR and NOT while magnitudes stay far below 2^127, which holds
+/// for a 0/1 flag and a u64 constant. Results past 2^120 give up (None).
+const EVAL_LIMIT: u128 = 1 << 120;
+
+fn eval_unary(op: u8, a: i128) -> Option<i128> {
+    let r = match op {
+        0x19 => -1 - a,                                     // NOT
+        _ => return None,
+    };
+    (r.unsigned_abs() < EVAL_LIMIT).then_some(r)
+}
+
+/// `a` is the top of the stack (the first operand), `b` the second.
+fn eval_binary(op: u8, a: i128, b: i128) -> Option<i128> {
+    let nonneg = a >= 0 && b >= 0;
+    let r = match op {
+        0x01 => a.checked_add(b)?,                          // ADD
+        0x02 => a.checked_mul(b)?,                          // MUL
+        0x03 => a.checked_sub(b)?,                          // SUB
+        0x04 | 0x05 if nonneg => if b == 0 { 0 } else { a / b },   // DIV, SDIV
+        0x06 | 0x07 if nonneg => if b == 0 { 0 } else { a % b },   // MOD, SMOD
+        0x0a if nonneg => match (a, b) {                    // EXP a^b
+            (_, 0) => 1,
+            (0, _) => 0,
+            (1, _) => 1,
+            _ if b <= 64 => a.checked_pow(b as u32)?,
+            _ => return None,
+        },
+        0x10 | 0x12 if nonneg => (a < b) as i128,           // LT, SLT
+        0x11 | 0x13 if nonneg => (a > b) as i128,           // GT, SGT
+        0x14 => (a == b) as i128,                           // EQ
+        0x16 => a & b,                                      // AND
+        0x17 => a | b,                                      // OR
+        0x18 => a ^ b,                                      // XOR
+        0x1a if nonneg => {                                 // BYTE(i, x): byte i, MSB first
+            if a >= 32 { 0 } else {
+                let shift = (31 - a) * 8;
+                if shift >= 120 { 0 } else { (b >> shift) & 0xff }
+            }
+        }
+        0x1b if nonneg => {                                 // SHL(shift, value)
+            if a >= 256 || b == 0 { 0 } else if a >= 100 { return None } else { b.checked_shl(a as u32)? }
+        }
+        0x1c | 0x1d if nonneg => if a >= 127 { 0 } else { b >> a },   // SHR, SAR
+        _ => return None,
+    };
+    (r.unsigned_abs() < EVAL_LIMIT).then_some(r)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -387,9 +492,20 @@ impl State {
     /// result was used on this path.
     fn consume(&mut self, v: V) {
         if let V::Call(id, pol) = v {
-            // A constant derived from the flag carries no outcome: branching
-            // on `ok | 1` or storing `ok * 0` examines nothing.
-            if pol != Pol::Lost {
+            // A value that is the same either way carries no outcome:
+            // storing `ok * 0` or returning `ok | 1` hands on nothing.
+            if pol.informs_value() {
+                insert_sorted(&mut self.used, id);
+            }
+        }
+    }
+
+    /// The condition of a JUMPI. Branching examines the outcome only if the
+    /// condition is zero on exactly one side: `ok + 5` (5 or 6) branches the
+    /// same way either time.
+    fn consume_branch(&mut self, v: V) {
+        if let V::Call(id, pol) = v {
+            if pol.informs_branch() {
                 insert_sorted(&mut self.used, id);
             }
         }
@@ -418,12 +534,31 @@ impl State {
     fn pure(&mut self, op: u8, args: &[V], otherwise: V) -> V {
         match self.call_in(args) {
             Some(V::Call(id, pol)) => {
-                let c = args.iter().find_map(|v| match v { V::Const(c) => Some(*c), _ => None });
-                let c = if args.len() == 1 { None } else { c };
-                V::Call(id, pol.through(op, c))
+                let at = args.iter().position(|v| matches!(v, V::Call(..))).unwrap_or(0);
+                V::Call(id, pol.through(op, args, at))
             }
             _ => otherwise,
         }
+    }
+
+    /// A bulk write of `len` bytes to memory at `dest` (CODECOPY,
+    /// CALLDATACOPY, EXTCODECOPY, RETURNDATACOPY, MCOPY). Remembered copies
+    /// it overlaps no longer describe that memory. With an unknown length,
+    /// everything from `dest` up may be overwritten. With an unknown `dest`
+    /// nothing can be ruled out or in; copies stay, and a RETURN that matches
+    /// several of them deploys each (see `record_return`). MSTORE is not a
+    /// bulk write: solc patches immutables into the copied runtime with it.
+    fn overwrite(&mut self, dest: V, len: V) {
+        let V::Const(d) = dest else { return };
+        let end = match len {
+            V::Const(0) => return,
+            V::Const(l) => d.saturating_add(l),
+            _ => u64::MAX,
+        };
+        self.copies.retain(|(m, _, l)| match m {
+            Some(m) => *m >= end || m.saturating_add(*l) <= d,
+            None => true,
+        });
     }
 
     /// On this path the call is known to have failed: its callee, and any
@@ -514,11 +649,19 @@ impl<'a> Interp<'a> {
     fn record_return(&mut self, st: &State, mem: V, len: V) {
         let konst = |v: V| match v { V::Const(c) => Some(c), _ => None };
         let (mem, len) = (konst(mem), konst(len));
-        let copy = len.and_then(|l| st.copies.iter().find(|(d, _, cl)| {
-            *cl == l && match (*d, mem) { (Some(a), Some(b)) => a == b, _ => true }
-        }));
-        if let Some(&(_, off, l)) = copy {
-            self.deploys.insert((off, l));
+        // Copies overwritten since are gone from `st.copies`; any left that
+        // could fill this interval are each analysed — when memory offsets
+        // are unknown, which one landed last cannot be told.
+        let mut explained = false;
+        if let Some(l) = len {
+            for &(d, off, cl) in &st.copies {
+                if cl == l && match (d, mem) { (Some(a), Some(b)) => a == b, _ => true } {
+                    self.deploys.insert((off, l));
+                    explained = true;
+                }
+            }
+        }
+        if explained {
             return;
         }
         let chunked = match (mem, len) {
@@ -579,7 +722,7 @@ impl<'a> Interp<'a> {
                     continue 'paths;
                 }
                 steps += 1;
-                if steps > MAX_STEPS || st.stack.len() > MAX_STACK {
+                if steps > MAX_STEPS {
                     self.complete = false;
                     self.lose_path(&st);
                     continue 'paths;
@@ -593,7 +736,13 @@ impl<'a> Interp<'a> {
                 // exceptional halt: the instruction never executes, nothing
                 // after it runs, and the halt reverts — so the path neither
                 // reaches further code nor counts as completing.
-                if st.stack.len() < lookup(op).stack_in.max(0) as usize {
+                let (pops, pushes) = (lookup(op).stack_in.max(0) as usize, lookup(op).stack_out.max(0) as usize);
+                if st.stack.len() < pops {
+                    continue 'paths;
+                }
+                // Likewise growing past 1024 items: an exceptional halt that
+                // reverts the frame, writes after a call included.
+                if st.stack.len() - pops + pushes > MAX_STACK {
                     continue 'paths;
                 }
                 self.reached[st.pc] = true;
@@ -638,7 +787,7 @@ impl<'a> Interp<'a> {
                     // ── comparisons: result is 0 or 1 ───────────────────
                     0x15 if matches!(st.stack.last(), Some(V::Created(..))) => {
                         if let Some(V::Created(id, pol)) = st.stack.pop() {
-                            st.stack.push(V::Created(id, pol.flip()));    // ISZERO
+                            st.stack.push(V::Created(id, pol.iszero()));  // ISZERO
                         }
                     }
                     0x10..=0x15 => {
@@ -805,7 +954,7 @@ impl<'a> Interp<'a> {
                             st.used.retain(|c| *c != id);
                         }
                         insert_sorted(&mut st.executed, id);
-                        st.stack.push(V::Call(id, Pol::Pos));
+                        st.stack.push(V::Call(id, POS));
                     }
 
                     // ── control flow ────────────────────────────────────
@@ -826,7 +975,7 @@ impl<'a> Interp<'a> {
                     0x57 => {
                         let target = st.pop();
                         let cond = st.pop();
-                        st.consume(cond);
+                        st.consume_branch(cond);
 
                         let take   = !matches!(cond, V::Const(0));
                         let fall   = !matches!(cond, V::Const(c) if c != 0);
@@ -834,8 +983,11 @@ impl<'a> Interp<'a> {
                         // Branching on a success flag tells each side the
                         // outcome: the jump is taken when cond is nonzero.
                         let (failed_if_taken, failed_if_fall) = match cond {
-                            V::Call(id, Pol::Pos) | V::Created(id, Pol::Pos) => (None, Some(id)),
-                            V::Call(id, Pol::Neg) | V::Created(id, Pol::Neg) => (Some(id), None),
+                            V::Call(id, pol) | V::Created(id, pol) => match pol.truthiness() {
+                                Some(true)  => (None, Some(id)),
+                                Some(false) => (Some(id), None),
+                                None        => (None, None),
+                            },
                             _ => (None, None),
                         };
 
@@ -909,6 +1061,7 @@ impl<'a> Interp<'a> {
                         for v in [dest, src, len] {
                             st.consume(v);
                         }
+                        st.overwrite(dest, len);
                         if let (V::Const(o), V::Const(l)) = (src, len) {
                             let mem = match dest { V::Const(m) => Some(m), _ => None };
                             if st.copies.len() < MAX_COPIES_PER_PATH {
@@ -923,9 +1076,23 @@ impl<'a> Interp<'a> {
                         for v in [dest, src, len] {
                             st.consume(v);
                         }
+                        st.overwrite(dest, len);
                         if len != V::Const(0) {
                             st.mem_tainted = true;
                         }
+                    }
+                    0x3c | 0x3e | 0x5e => {         // EXTCODECOPY, RETURNDATACOPY, MCOPY
+                        if op == 0x3c {
+                            let addr = st.pop();
+                            st.consume(addr);
+                        }
+                        let dest = st.pop();
+                        let src = st.pop();
+                        let len = st.pop();
+                        for v in [dest, src, len] {
+                            st.consume(v);
+                        }
+                        st.overwrite(dest, len);
                     }
                     0x51 => {                                       // MLOAD
                         let off = st.pop();
@@ -958,7 +1125,7 @@ impl<'a> Interp<'a> {
                             insert_sorted(&mut st.sticky, id);
                         }
                         insert_sorted(&mut st.interactions, id);
-                        st.stack.push(V::Created(id, Pol::Pos));
+                        st.stack.push(V::Created(id, Pol::PosNz));   // an address, not 0/1
                     }
 
                     // ── everything else: generic effect ─────────────────

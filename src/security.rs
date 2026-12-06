@@ -424,12 +424,15 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
                 continue;
             }
             // CODECOPY pads with zeros past the end of the code; so does this.
-            let mut bytes = code[off.min(code.len())..(off + len).min(code.len())].to_vec();
+            // `off` comes from a constant in the code and can sit anywhere up to
+            // 2^64 - 1, so the end is saturated rather than added.
+            let start = off.min(code.len());
+            let mut bytes = code[start..off.saturating_add(len).min(code.len()).max(start)].to_vec();
             let padded = bytes.len() < len;
             bytes.resize(len, 0);
             let sub = analyze_at_depth(&crate::disasm::disassemble(&bytes), depth + 1);
             for mut f in sub.findings {
-                f.offset = f.offset.map(|o| o + off);
+                f.offset = f.offset.map(|o| o.saturating_add(off));
                 f.description = format!(
                     "{} [in the deployed runtime: {len} bytes at 0x{off:04x}{}]",
                     f.description,
