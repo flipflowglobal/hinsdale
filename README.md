@@ -167,12 +167,20 @@ explores from offset 0, follows both arms of every branch, and tracks return
 addresses on the stack so internal-function returns resolve:
 
 - **Reentrancy** — a storage write that executes after a gas-forwarding
-  external call *on the same path*. Not flagged: calls limited to the 2300-gas
-  stipend (including solc's `transfer` encoding), and the release of a proven
+  external call *on the same path*. Not flagged: calls whose callee gets at
+  most 2300 gas, and the release of a proven
   reentrancy guard — a constant slot that was read, then set to a constant
   before the call, and set to a *different* constant after it. Anything else
   written after the call is flagged: a computed value, the same constant again,
   or any slot without that check-then-set evidence.
+
+  "At most 2300 gas" counts the value-transfer stipend: a nonzero value makes
+  the EVM add 2300 on top of the gas argument, so `call{value: v, gas: 2300}`
+  hands the callee up to 4600 and *is* flagged. solc's `transfer`/`send`
+  encode gas as `iszero(v) * 2300`, which is exactly 2300 in total either way,
+  and is recognised as safe. That recognition assumes the `iszero` operand is
+  the call's value, as it always is in compiler output; value identity isn't
+  tracked, because it would split abstract states at every branch.
 - **Unchecked call return** — some path executes the call and ends
   successfully without the success flag ever feeding a branch, comparison,
   store or return. Tracked per path, so checking the flag on one branch does
@@ -343,7 +351,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (80)
+cargo test                          # Rust: assembler, detectors, selectors (83)
 python3 python/test_hinsdale.py     # Python wrapper (8)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

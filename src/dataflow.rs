@@ -16,8 +16,9 @@
 //   Const(n)   a PUSH immediate that fits in 64 bits — enough for every jump
 //              target, so return addresses pushed before an internal call are
 //              tracked and "computed" return jumps resolve
-//   Le(n)      some value known to be ≤ n (comparison results, masks, and the
-//              2300-gas stipend expression solc emits for `transfer`)
+//   Le(n)      some value known to be ≤ n (comparison results, masks)
+//   ZeroTest   the result of ISZERO: 0 or 1
+//   TransferGas(c)  ZeroTest × c — solc's `transfer`/`send` gas, iszero(v) × 2300
 //   Gas        the result of GAS — a call forwarding everything
 //   Call(id)   the success flag pushed by external call `id`
 //   Calldata   anything derived from CALLDATALOAD
@@ -55,6 +56,8 @@ const MAX_PRE_SLOTS: usize = 8;
 enum V {
     Const(u64),
     Le(u64),
+    ZeroTest,
+    TransferGas(u64),
     Gas,
     Call(u16),
     Calldata,
@@ -64,7 +67,8 @@ enum V {
 impl V {
     fn upper_bound(self) -> Option<u64> {
         match self {
-            V::Const(n) | V::Le(n) => Some(n),
+            V::Const(n) | V::Le(n) | V::TransferGas(n) => Some(n),
+            V::ZeroTest => Some(1),
             _ => None,
         }
     }
@@ -353,7 +357,7 @@ impl<'a> Interp<'a> {
                             let v = st.pop();
                             st.consume(v);
                         }
-                        st.stack.push(V::Le(1));
+                        st.stack.push(if op == 0x15 { V::ZeroTest } else { V::Le(1) });
                     }
 
                     // ── MUL / AND keep an upper bound when they can ─────
@@ -365,9 +369,14 @@ impl<'a> Interp<'a> {
                         let out = if a == V::Calldata || b == V::Calldata {
                             V::Calldata
                         } else if op == 0x02 {
-                            match (a.upper_bound(), b.upper_bound()) {
-                                (Some(x), Some(y)) => V::Le(x.saturating_mul(y)),
-                                _ => V::Unknown,
+                            match (a, b) {
+                                // iszero(x) × c: the gas solc emits for transfer/send.
+                                (V::ZeroTest, V::Const(c)) | (V::Const(c), V::ZeroTest) =>
+                                    V::TransferGas(c),
+                                _ => match (a.upper_bound(), b.upper_bound()) {
+                                    (Some(x), Some(y)) => V::Le(x.saturating_mul(y)),
+                                    _ => V::Unknown,
+                                },
                             }
                         } else {
                             match (a.upper_bound(), b.upper_bound()) {
@@ -439,21 +448,40 @@ impl<'a> Interp<'a> {
                     _ if is_external_call(op) => {
                         let id = self.call_id[&st.pc];
                         let argc = lookup(op).stack_in as usize;
-                        let gas = st.pop();
-                        let to  = st.pop();
-                        st.consume(gas);
-                        st.consume(to);
-                        for _ in 2..argc {
-                            let v = st.pop();
-                            st.consume(v);
+                        let args: Vec<V> = (0..argc).map(|_| st.pop()).collect();
+                        for v in &args {
+                            st.consume(*v);
                         }
+                        let (gas, to) = (args[0], args[1]);
+                        // CALL and CALLCODE carry a value as their third argument.
+                        let value = if matches!(op, 0xf1 | 0xf2) { Some(args[2]) } else { None };
 
                         let fact = &mut self.calls[id as usize];
                         if !fact.reached {
                             fact.reached = true;
                             fact.stipend_only = true;
                         }
-                        let stipend = gas.upper_bound().is_some_and(|g| g <= STIPEND);
+
+                        // Gas the callee can actually spend. A nonzero value
+                        // makes the EVM add a 2300 stipend on top of the gas
+                        // argument (EIP-150), so `call{value: v, gas: 2300}`
+                        // hands over up to 4600 — enough, with a warm slot, to
+                        // re-enter and write storage. Only a provably zero value
+                        // adds nothing.
+                        //
+                        // solc's transfer/send passes iszero(v) × 2300 with v as
+                        // the value: 2300 when v is 0, and 0 + 2300 stipend
+                        // otherwise — exactly 2300 either way. That reading
+                        // assumes the ISZERO operand is the call's value, which
+                        // holds for compiler output; the domain does not track
+                        // value identity, because doing so would split abstract
+                        // states at every branch.
+                        let effective = match (gas, value) {
+                            (V::TransferGas(c), Some(_)) => Some(c.max(STIPEND)),
+                            (g, Some(V::Const(0))) | (g, None) => g.upper_bound(),
+                            (g, Some(_)) => g.upper_bound().map(|b| b.saturating_add(STIPEND)),
+                        };
+                        let stipend = effective.is_some_and(|g| g <= STIPEND);
                         if !stipend {
                             fact.stipend_only = false;
                         }

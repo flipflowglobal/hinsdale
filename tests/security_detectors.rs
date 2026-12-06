@@ -273,6 +273,8 @@ fn guard_does_not_excuse_other_writes() {
     assert!(has(&r, "SSTORE_AFTER_CALL"), "write to slot 3 should be flagged: {:?}", patterns(&r));
 }
 
+/// 2300 gas and a zero value: the callee gets exactly 2300, too little to
+/// re-enter and write storage.
 #[test]
 fn stipend_call_cannot_reenter() {
     let r = report_asm(&format!("
@@ -280,9 +282,9 @@ fn stipend_call_cannot_reenter() {
         PUSH0
         PUSH0
         PUSH0
-        PUSH1 0x01
+        PUSH0               ; value = 0: no stipend is added
         CALLER
-        PUSH2 0x08fc        ; 2300 gas: the send/transfer stipend
+        PUSH2 0x08fc        ; 2300 gas
         CALL
         {REQUIRE_SUCCESS}
         PUSH0
@@ -541,4 +543,49 @@ fn jumpdest_behind_an_unresolved_jump_stays_live() {
         SELFDESTRUCT
     ");
     assert!(has(&r, "SELFDESTRUCT"), "possibly-reachable block dropped: {:?}", patterns(&r));
+}
+
+
+// ── Regression from the third Codex finding: the value-transfer stipend ───
+
+/// Codex: with a nonzero value the EVM adds a 2300 stipend on top of the gas
+/// argument (EIP-150), so `gas: 2300` plus a value gives the callee up to
+/// 4600 — enough to re-enter and write a warm slot. Not stipend-only.
+#[test]
+fn gas_limited_call_with_value_can_reenter() {
+    let r = report_asm(&format!("
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH1 0x01          ; nonzero value: +2300 stipend
+        CALLER
+        PUSH2 0x08fc        ; gas 2300 → callee gets up to 4600
+        CALL
+        {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "4600-gas call treated as stipend-only: {:?}", patterns(&r));
+}
+
+/// Real solc 0.8.26: transfer() of a parameter, of msg.value, and of a
+/// stored balance, each followed by a storage write. All safe.
+#[test]
+fn solc_transfer_then_write_is_not_reentrancy() {
+    let r = report_hex(include_str!("fixtures/transfer_then_write.runtime.hex"));
+    assert!(r.dataflow_complete);
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "transfer() misread as re-entrant: {:?}", patterns(&r));
+}
+
+/// Real solc 0.8.26: `call{value: amount, gas: 2300}` then a storage write.
+#[test]
+fn solc_gas_limited_value_call_is_reentrancy() {
+    let r = report_hex(include_str!("fixtures/gas_limited_value_call.runtime.hex"));
+    assert!(r.dataflow_complete);
+    assert_eq!(severity_of(&r, "SSTORE_AFTER_CALL"), Some(Severity::High), "got {:?}", patterns(&r));
 }
