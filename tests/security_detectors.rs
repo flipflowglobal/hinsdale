@@ -2337,3 +2337,150 @@ fn a_tautological_check_is_not_a_guard_check() {
         assert!(has(&r, "SSTORE_AFTER_CALL"), "{name}: got {:?}", patterns(&r));
     }
 }
+
+// ── Regressions from the sixteenth Codex review ───────────────────────────
+
+/// Codex: a branch on the guard slot counted as the entry check even when
+/// both sides rejoin before the call — nothing is blocked — so the write
+/// after the call was excused as a guard release.
+#[test]
+fn a_check_whose_sides_rejoin_is_not_a_guard() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        SLOAD
+        PUSH join
+        JUMPI               ; both sides continue to `join`
+    join:
+        JUMPDEST
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE              ; not a guard release
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Control: a check whose failing side reverts through an internal helper
+/// (as solc's error encoding does: call a helper, return, then REVERT)
+/// still blocks re-entry, so the release is excused.
+#[test]
+fn a_check_that_reverts_through_a_helper_is_a_guard() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        SLOAD
+        PUSH1 0x02
+        EQ
+        ISZERO
+        PUSH ok
+        JUMPI               ; not entered → continue
+        PUSH back
+        PUSH encode
+        JUMP                ; entered: encode the error, then revert
+    back:
+        JUMPDEST
+        PUSH0
+        PUSH0
+        REVERT
+    encode:
+        JUMPDEST
+        JUMP                ; return to `back`
+    ok:
+        JUMPDEST
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE              ; released
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// A check whose blocking side makes an external call before reverting
+/// does not stop anything: the callee runs regardless.
+#[test]
+fn a_check_whose_blocking_side_calls_out_is_not_a_guard() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        SLOAD
+        PUSH entered
+        JUMPI
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE
+        STOP
+    entered:
+        JUMPDEST
+        {CALL_ALL_GAS}
+        POP
+        STOP                ; 'entered' still gets somewhere
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Control: `if (entered) return;` blocks re-entry too — the re-entrant
+/// call does nothing — so it is a guard although its other side succeeds.
+#[test]
+fn an_early_return_check_is_a_guard() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        SLOAD
+        PUSH1 0x02
+        EQ
+        PUSH entered
+        JUMPI
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE              ; released
+        STOP
+    entered:
+        JUMPDEST
+        STOP                ; return early
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// If the blocking side leaves the analysis's sight (an unresolvable jump),
+/// whether it reaches a call is unknown, so the check is not trusted.
+#[test]
+fn a_check_whose_blocking_side_is_lost_is_not_a_guard() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        SLOAD
+        PUSH entered
+        JUMPI
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE
+        STOP
+    entered:
+        JUMPDEST
+        PUSH0
+        CALLDATALOAD
+        JUMP                ; unresolvable
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}

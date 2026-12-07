@@ -36,7 +36,7 @@
 
 use crate::disasm::Disassembly;
 use crate::opcodes::{lookup, OpcodeCategory};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::{Hash, Hasher};
 
 /// Distinct abstract states admitted per instruction before exploration of
@@ -463,7 +463,7 @@ fn linear_live(dis: &Disassembly, metadata_start: Option<usize>) -> Vec<bool> {
 
 // ── Interpreter ───────────────────────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct State {
     pc:         usize,          // instruction index
     stack:      Vec<V>,
@@ -473,10 +473,10 @@ struct State {
     interactions: Vec<u32>,
     /// Guard candidates: (slot, value) constant writes made before any
     /// re-entrant call, to a constant slot this path had already read.
-    pre_slots:  Vec<(Slot, u64)>,
+    pre_slots:  Vec<(Slot, u64, Check)>,
     /// Constant slots whose value decided a branch on this path (the
     /// guard's entry check: `require(status != ENTERED)`).
-    sloaded:    Vec<Slot>,
+    sloaded:    Vec<(Slot, Check)>,
     /// External calls executed on this path, and those whose success flag
     /// this path consumed. Sorted, deduplicated.
     executed:   Vec<u32>,
@@ -490,7 +490,10 @@ struct State {
     read_calldata: bool,
     /// Storage writes after a call on this path: (call id, SSTORE offset).
     /// Reported only if the path commits; a revert undoes them.
-    pending:    Vec<(u32, usize)>,
+    /// A write excused as a guard release carries the check it relies on;
+    /// whether that check really blocks re-entry is only known once
+    /// exploration is done (see `Interp::escaped`).
+    pending:    Vec<(u32, usize, Option<Check>)>,
     /// Calls executed again — a loop — while an earlier execution was still
     /// a live interaction. Ids are per instruction, so a later iteration's
     /// failure cannot tell its own writes from the earlier, successful
@@ -513,6 +516,12 @@ struct State {
 /// slot 0 says nothing about SSTORE slot 0 — and bit 1 when the key is a
 /// `V::Word` id rather than the value itself.
 type Slot = (u8, u64);
+
+/// One side of a JUMPI on a guard slot's value: (instruction index, jumped).
+/// A guard's check is real only if the *other* side of its branch never
+/// reaches an external call — in a `require` because it reverts, in
+/// `if (entered) return;` because it returns.
+type Check = (u32, bool);
 
 fn slot_of(key: V, transient: bool) -> Option<Slot> {
     match key {
@@ -582,21 +591,31 @@ const FREE_MEMORY_START: u64 = 0x80;
 /// return they would have explained is reported as unanalysed instead.
 const MAX_COPIES_PER_PATH: usize = 16;
 
+/// Hashes every field but `pc` (states are bucketed by pc already).
+/// Equality is derived and exact: states are deduplicated by full
+/// comparison, so a hash collision can cost time but never drop a path.
+impl Hash for State {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.stack.hash(h);
+        self.interactions.hash(h);
+        self.pre_slots.hash(h);
+        self.sloaded.hash(h);
+        self.executed.hash(h);
+        self.used.hash(h);
+        self.mem_tainted.hash(h);
+        self.read_calldata.hash(h);
+        self.pending.hash(h);
+        self.sticky.hash(h);
+        self.copies.hash(h);
+        self.orphaned.hash(h);
+    }
+}
+
 impl State {
+    #[cfg(test)]
     fn fingerprint(&self) -> u64 {
-        let mut h = FxHasher::default();
-        self.stack.hash(&mut h);
-        self.interactions.hash(&mut h);
-        self.pre_slots.hash(&mut h);
-        self.sloaded.hash(&mut h);
-        self.executed.hash(&mut h);
-        self.used.hash(&mut h);
-        self.mem_tainted.hash(&mut h);
-        self.read_calldata.hash(&mut h);
-        self.pending.hash(&mut h);
-        self.sticky.hash(&mut h);
-        self.copies.hash(&mut h);
-        self.orphaned.hash(&mut h);
+        let mut h = rustc_hash::FxHasher::default();
+        self.hash(&mut h);
         h.finish()
     }
 
@@ -765,7 +784,7 @@ impl State {
             return;     // an earlier execution of this call may have succeeded
         }
         self.interactions.retain(|c| *c != id);
-        self.pending.retain(|(c, _)| *c != id);
+        self.pending.retain(|(c, _, _)| *c != id);
     }
 }
 
@@ -792,6 +811,10 @@ struct Interp<'a> {
     call_id:    FxHashMap<usize, u32>,     // instruction index → call id
     calls:      Vec<CallFact>,
     reentrancy: FxHashSet<ReentrancyFact>,
+    /// Writes excused as guard releases, with the checks they rely on.
+    releases:   FxHashMap<ReentrancyFact, Vec<Check>>,
+    /// Guard-branch sides some path took and then got somewhere from.
+    escaped:    FxHashSet<Check>,
     reached:    Vec<bool>,
     unresolved: usize,
     complete:   bool,
@@ -855,11 +878,21 @@ impl<'a> Interp<'a> {
         self.commit_pending(st);
     }
 
+    /// This path reached an external call or creation, or went out of
+    /// sight: every guard-branch side it took escapes. A side that only
+    /// returns (`if (entered) return;`) or reverts blocks re-entry.
+    fn escape(&mut self, st: &State) {
+        for (_, check) in &st.sloaded {
+            self.escaped.insert(*check);
+        }
+    }
+
     /// Exploration lost this path (an unresolved jump, a budget cap). Whether
     /// it would have committed is unknown, so its storage-after-call writes
     /// are reported: for reentrancy, unknown must not read as safe. (Its
     /// unused call flags are not: their later use is equally unknown.)
     fn lose_path(&mut self, st: &State) {
+        self.escape(st);
         self.commit_pending(st);
     }
 
@@ -920,11 +953,15 @@ impl<'a> Interp<'a> {
     }
 
     fn commit_pending(&mut self, st: &State) {
-        for (cid, sstore) in &st.pending {
-            self.reentrancy.insert(ReentrancyFact {
-                call_offset:   self.calls[*cid as usize].offset,
-                sstore_offset: *sstore,
-            });
+        for &(cid, sstore, release) in &st.pending {
+            let fact = ReentrancyFact {
+                call_offset:   self.calls[cid as usize].offset,
+                sstore_offset: sstore,
+            };
+            match release {
+                None => { self.reentrancy.insert(fact); }
+                Some(check) => self.releases.entry(fact).or_default().push(check),
+            }
         }
     }
 
@@ -937,7 +974,7 @@ impl<'a> Interp<'a> {
     }
 
     fn run(&mut self) {
-        let mut seen: FxHashMap<usize, FxHashSet<u64>> = FxHashMap::default();
+        let mut seen: FxHashMap<usize, FxHashSet<State>> = FxHashMap::default();
         let mut work: Vec<State> = vec![State {
             pc: 0, stack: Vec::new(), interactions: Vec::new(), pre_slots: Vec::new(),
             sloaded: Vec::new(), executed: Vec::new(), used: Vec::new(),
@@ -949,7 +986,7 @@ impl<'a> Interp<'a> {
         'paths: while let Some(mut st) = work.pop() {
             // Admit the state at its entry point, or drop it as already seen.
             let at = seen.entry(st.pc).or_default();
-            if !at.insert(st.fingerprint()) {
+            if !at.insert(st.clone()) {
                 continue;
             }
             if at.len() > MAX_STATES_PER_PC {
@@ -1102,10 +1139,10 @@ impl<'a> Interp<'a> {
                                 // shape. Computed values (balances, totals)
                                 // never qualify.
                                 if let (Some(k), V::Const(v)) = (slot_of(key, transient), val) {
-                                    if st.sloaded.binary_search(&k).is_ok() {
-                                        st.pre_slots.retain(|(slot, _)| *slot != k);
+                                    if let Some(&(_, check)) = st.sloaded.iter().find(|(s, _)| *s == k) {
+                                        st.pre_slots.retain(|(slot, _, _)| *slot != k);
                                         if st.pre_slots.len() < MAX_PRE_SLOTS {
-                                            st.pre_slots.push((k, v));
+                                            st.pre_slots.push((k, v, check));
                                             st.pre_slots.sort_unstable();
                                         }
                                     }
@@ -1119,13 +1156,14 @@ impl<'a> Interp<'a> {
                                 // update after an interaction.
                                 let guard_restore = match (slot_of(key, transient), val) {
                                     (Some(k), V::Const(v)) => st.pre_slots.iter()
-                                        .any(|(slot, before)| *slot == k && *before != v),
-                                    _ => false,
+                                        .find(|(slot, before, _)| *slot == k && *before != v)
+                                        .map(|(_, _, check)| *check),
+                                    _ => None,
                                 };
-                                if !guard_restore {
-                                    for cid in st.interactions.clone() {
-                                        insert_sorted(&mut st.pending, (cid, ins.offset));
-                                    }
+                                // Held either way; a release is dropped at the
+                                // end only if its check proved real.
+                                for cid in st.interactions.clone() {
+                                    insert_sorted(&mut st.pending, (cid, ins.offset, guard_restore));
                                 }
                             }
                         }
@@ -1208,6 +1246,7 @@ impl<'a> Interp<'a> {
                             st.used.retain(|c| *c != id);
                         }
                         insert_sorted(&mut st.executed, id);
+                        self.escape(&st);                 // reached an external call
                         st.stack.push(V::Call(id, POS));
                     }
 
@@ -1230,11 +1269,13 @@ impl<'a> Interp<'a> {
                         let target = st.pop();
                         let cond = st.pop();
                         st.consume_branch(cond);
-                        if let V::Read(k) = cond {
-                            if st.sloaded.len() < MAX_PRE_SLOTS {
-                                insert_sorted(&mut st.sloaded, k);
-                            }
-                        }
+                        // A branch on a guard slot's value: each side records
+                        // which side it is. The check is a guard only if the
+                        // other side never escapes (decided after exploration).
+                        let guard_slot = match cond {
+                            V::Read(k) if st.sloaded.len() < MAX_PRE_SLOTS => Some(k),
+                            _ => None,
+                        };
 
                         let take   = !matches!(cond, V::Const(0));
                         let fall   = !matches!(cond, V::Const(c) if c != 0);
@@ -1254,6 +1295,9 @@ impl<'a> Interp<'a> {
                             match self.resolve(target) {
                                 Some(next) => {
                                     let mut branch = st.clone();
+                                    if let Some(k) = guard_slot {
+                                        insert_sorted(&mut branch.sloaded, (k, (branch.pc as u32, true)));
+                                    }
                                     branch.pc = next;
                                     if let Some(id) = failed_if_taken {
                                         branch.call_failed(id);
@@ -1271,6 +1315,9 @@ impl<'a> Interp<'a> {
                         }
                         if let Some(id) = failed_if_fall {
                             st.call_failed(id);
+                        }
+                        if let Some(k) = guard_slot {
+                            insert_sorted(&mut st.sloaded, (k, (st.pc as u32, false)));
                         }
                         st.pc += 1;
                         work.push(st);
@@ -1400,6 +1447,7 @@ impl<'a> Interp<'a> {
                             insert_sorted(&mut st.sticky, id);
                         }
                         insert_sorted(&mut st.interactions, id);
+                        self.escape(&st);                 // ran foreign init code
                         st.stack.push(V::Created(id, Pol::PosNz));   // an address, not 0/1
                     }
 
@@ -1497,6 +1545,8 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         call_id: call_id.clone(),
         calls: calls.clone(),
         reentrancy: FxHashSet::default(),
+        releases: FxHashMap::default(),
+        escaped: FxHashSet::default(),
         reached: vec![false; n_ins],
         unresolved: 0,
         complete: true,
@@ -1550,6 +1600,14 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         }
     }
 
+    // A guard release is excused only if, on every path that made it, the
+    // check it relies on blocked re-entry: the other side of that branch
+    // never escaped. A branch whose sides rejoin before the call is no guard.
+    for (fact, checks) in &it.releases {
+        if checks.iter().any(|&(site, side)| it.escaped.contains(&(site, !side))) {
+            it.reentrancy.insert(fact.clone());
+        }
+    }
     let mut reentrancy: Vec<ReentrancyFact> = it.reentrancy.into_iter().collect();
     reentrancy.sort_by_key(|r| (r.sstore_offset, r.call_offset));
 
@@ -1608,11 +1666,12 @@ pub fn analyze(dis: &Disassembly) -> Facts {
 mod tests {
     use super::*;
 
-    /// States at one pc are merged by fingerprint, so a field that changes
-    /// what a path does later but is left out of it lets one path silently
-    /// stand in for another. Every field but `pc` (states are already keyed
-    /// by it) must move the fingerprint. The exhaustive destructuring makes
-    /// adding a field without listing it here a compile error.
+    /// States at one pc are deduplicated by full equality, so the hash only
+    /// buckets them — but a field left out of it would put states differing
+    /// only there in one bucket, degrading the per-pc set to a linear scan.
+    /// Every field but `pc` (states are already keyed by it) must move the
+    /// hash. The exhaustive destructuring makes adding a field without
+    /// listing it here a compile error.
     #[test]
     fn fingerprint_covers_every_field() {
         let base = State {
@@ -1629,13 +1688,13 @@ mod tests {
         let variants: Vec<(&str, fn(&mut State))> = vec![
             ("stack",         |s| s.stack.push(V::Unknown)),
             ("interactions",  |s| s.interactions.push(0)),
-            ("pre_slots",     |s| s.pre_slots.push(((0, 0), 0))),
-            ("sloaded",       |s| s.sloaded.push((0, 0))),
+            ("pre_slots",     |s| s.pre_slots.push(((0, 0), 0, (0, false)))),
+            ("sloaded",       |s| s.sloaded.push(((0, 0), (0, false)))),
             ("executed",      |s| s.executed.push(0)),
             ("used",          |s| s.used.push(0)),
             ("mem_tainted",   |s| s.mem_tainted = true),
             ("read_calldata", |s| s.read_calldata = true),
-            ("pending",       |s| s.pending.push((0, 0))),
+            ("pending",       |s| s.pending.push((0, 0, None))),
             ("sticky",        |s| s.sticky.push(0)),
             ("copies",        |s| s.copies.push((Mem::Unknown, 0, 0, false))),
             ("orphaned",      |s| s.orphaned.push(0)),

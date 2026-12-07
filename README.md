@@ -201,7 +201,10 @@ addresses on the stack so internal-function returns resolve:
   transient-guard slots, compared by their full value. The entry check must
   be real: the slot's value has to decide a branch (`SLOAD; POP` is not a
   check), compared with constants rather than with itself, by an op whose
-  result depends on it (`x * 0` and `x < 0` decide nothing). The stipend rule applies to `TSTORE`s that can actually run.
+  result depends on it (`x * 0` and `x < 0` decide nothing), and its other
+  side must never reach an external call — it reverts (even through a
+  helper) or returns early. Sides that rejoin before the call block
+  nothing; that is decided after exploration, from where each side went. The stipend rule applies to `TSTORE`s that can actually run.
 - **Unchecked call return** — some path executes the call and ends
   successfully without the success flag ever reaching a branch, store, hash,
   log, call argument or return. Transforming the flag (`iszero(ok)`,
@@ -244,6 +247,8 @@ addresses on the stack so internal-function returns resolve:
   that runtime is data. Each deployed
   region is analysed as its own contract and its findings reported at their
   offsets within the input, so init code and runtime report the same issues.
+- **States are compared exactly.** Paths are deduplicated per instruction
+  by full state equality, not by a hash, so a collision can never drop one.
 - **Stack underflow and overflow halt the path**, as they do in the EVM, so
   code after them is never treated as reachable, and writes before them are
   rolled back with the frame. So do `RJUMP`/`RJUMPI`/`RJUMPV`,
@@ -423,7 +428,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (168)
+cargo test                          # Rust: assembler, detectors, selectors (173)
 python3 python/test_hinsdale.py     # Python wrapper (11)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM
