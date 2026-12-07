@@ -156,6 +156,25 @@ impl Pol {
     }
 }
 
+/// The result of `op` when it is the same for every value of the one
+/// non-constant operand: absorbing elements and empty comparisons. `args`
+/// are top of stack first.
+fn absorbed(op: u8, args: &[V]) -> Option<u64> {
+    let k = |i: usize| match args.get(i) { Some(V::Const(c)) => Some(*c), _ => None };
+    let (a, b) = (k(0), k(1));
+    match op {
+        0x02 | 0x16 if a == Some(0) || b == Some(0) => Some(0),     // x * 0, x & 0
+        0x04 | 0x05 if a == Some(0) || b == Some(0) => Some(0),     // 0 / x, x / 0
+        0x06 | 0x07 if a == Some(0) || matches!(b, Some(0 | 1)) => Some(0),  // 0 % x, x % 0, x % 1
+        0x10 if b == Some(0) => Some(0),                            // x < 0
+        0x11 if a == Some(0) => Some(0),                            // 0 > x
+        0x0a if b == Some(0) || a == Some(1) => Some(1),            // x ** 0, 1 ** x
+        0x1a if a.is_some_and(|i| i >= 32) => Some(0),              // BYTE(i >= 32, x)
+        0x1b | 0x1c if a.is_some_and(|s| s >= 256) => Some(0),      // x << 256, x >> 256
+        _ => None,
+    }
+}
+
 /// Small 256-bit values as i128 two's complement: exact for ADD, SUB, MUL,
 /// AND, OR, XOR and NOT while magnitudes stay far below 2^127, which holds
 /// for a 0/1 flag and a u64 constant. Results past 2^120 give up (None).
@@ -299,6 +318,11 @@ pub struct Facts {
     /// constructor does. To the constructor they are data, so liveness
     /// excludes them; the security pass analyses each as its own contract.
     pub deployed:         Vec<(usize, usize)>,
+    /// For a deployed region (offset, length): byte ranges, relative to it,
+    /// of PUSH operands the constructor patched (immutables). Their values
+    /// in the code are placeholders, so the region's analysis treats those
+    /// pushes as unknown rather than as the constants in the bytes.
+    pub patched_operands: FxHashMap<(usize, usize), Vec<(usize, usize)>>,
     /// Returned memory that may be deployed code but is not a copy of a
     /// region of this code, so its bytes are not reconstructed. Reported as
     /// unanalysed rather than silently skipped.
@@ -632,8 +656,19 @@ impl State {
             }
             // A comparison or mask of one slot's value with constants is still
             // that slot's check (`status == 2`, `slot & 0xff`).
+            // Only with the read as the one unknown operand: comparing it
+            // with itself (`SLOAD; DUP1; EQ`) decides nothing. And an op that
+            // gives the same result for every value (`x * 0`, `x < 0`) is a
+            // constant, not a check.
             _ => match args.iter().find(|v| matches!(v, V::Read(_))) {
-                Some(r) if args.iter().all(|v| v == r || matches!(v, V::Const(_) | V::Word(_))) => *r,
+                Some(r) if args.iter().filter(|v| matches!(v, V::Read(_))).count() == 1
+                    && args.iter().all(|v| v == r || matches!(v, V::Const(_) | V::Word(_))) =>
+                {
+                    match absorbed(op, args) {
+                        Some(c) => V::Const(c),
+                        None => *r,
+                    }
+                }
                 _ => otherwise,
             },
         }
@@ -646,8 +681,16 @@ impl State {
     /// opcode — changes the code itself; so may one at an unknown place.
     /// Either marks the copy modified (`is_operand` says, per byte of the
     /// copied region, whether it is PUSH data).
-    fn patch(&mut self, off: V, width: u64, is_operand: &mut impl FnMut(u64, u64, u64) -> bool) {
+    ///
+    /// Operand-only patches are returned as (code offset, length, first byte,
+    /// end byte) of the copied region: the instructions survive, but the
+    /// pushed values no longer are the bytes in the code, so the deployed
+    /// analysis must not take them as constants.
+    fn patch(
+        &mut self, off: V, width: u64, is_operand: &mut impl FnMut(u64, u64, u64) -> bool,
+    ) -> Vec<(u64, u64, u64, u64)> {
         let at = mem_of(off);
+        let mut operand_patches = Vec::new();
         for c in &mut self.copies {
             if c.3 {
                 continue;
@@ -658,6 +701,9 @@ impl State {
                     // Bytes [rel, rel + width) of the copy, clipped to it.
                     let lo = rel.max(0);
                     let hi = (rel + width as i128).min(len as i128);
+                    if lo < hi && (lo..hi).all(|m| is_operand(code_off, len, m as u64)) {
+                        operand_patches.push((code_off, len, lo as u64, hi as u64));
+                    }
                     lo < hi && !(lo..hi).all(|m| is_operand(code_off, len, m as u64))
                 }
                 // Unrelated places: only a write below free memory provably
@@ -665,6 +711,7 @@ impl State {
                 None => !(!matches!(dest, Mem::Abs(_)) && at.below_free_memory(width)),
             };
         }
+        operand_patches
     }
 
     /// A bulk write of `len` bytes to memory at `dest` (CODECOPY,
@@ -751,6 +798,9 @@ struct Interp<'a> {
     /// Code regions (offset, length) some path copied with CODECOPY and then
     /// handed back with RETURN.
     deploys:    FxHashSet<(u64, u64)>,
+    /// Per copied region (code offset, length): byte ranges of PUSH operands
+    /// some path patched with MSTORE before returning (immutables).
+    patched:    FxHashMap<(u64, u64), Vec<(u64, u64)>>,
     /// RETURNs no copy on their own path explains that may be deployed code:
     /// (memory offset, length) where constant → CODECOPY partly fills it.
     gaps:       FxHashMap<(Option<u64>, Option<u64>), GapReason>,
@@ -1266,10 +1316,16 @@ impl<'a> Interp<'a> {
                             let width = if op == 0x52 { 32 } else { 1 };
                             let masks = &mut self.operand_masks;
                             let code = &self.code;
-                            st.patch(off, width, &mut |code_off, len, at| {
+                            let patches = st.patch(off, width, &mut |code_off, len, at| {
                                 operand_mask(masks, code, code_off, len)
                                     .get(at as usize).copied().unwrap_or(false)
                             });
+                            for (code_off, len, lo, hi) in patches {
+                                let ranges = self.patched.entry((code_off, len)).or_default();
+                                if !ranges.contains(&(lo, hi)) {
+                                    ranges.push((lo, hi));
+                                }
+                            }
                         }
                     }
                     0x39 => {                                       // CODECOPY
@@ -1445,6 +1501,7 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         unresolved: 0,
         complete: true,
         deploys: FxHashSet::default(),
+        patched: FxHashMap::default(),
         gaps: FxHashMap::default(),
         code: code.clone(),
         has_tstore,
@@ -1530,8 +1587,13 @@ pub fn analyze(dis: &Disassembly) -> Facts {
     }));
     unanalysed_deploys.sort_unstable();
 
+    let patched_operands = it.patched.iter()
+        .map(|(&(o, l), r)| ((o as usize, l as usize),
+            r.iter().map(|&(a, b)| (a as usize, b as usize)).collect()))
+        .collect();
     Facts {
         deployed,
+        patched_operands,
         unanalysed_deploys,
         live: if exact { it.reached.clone() } else { linear_live(dis, metadata_start) },
         metadata_start,

@@ -200,7 +200,8 @@ addresses on the stack so internal-function returns resolve:
   space, and at 32-byte slots such as OpenZeppelin's ERC-7201 and
   transient-guard slots, compared by their full value. The entry check must
   be real: the slot's value has to decide a branch (`SLOAD; POP` is not a
-  check). The stipend rule applies to `TSTORE`s that can actually run.
+  check), compared with constants rather than with itself, by an op whose
+  result depends on it (`x * 0` and `x < 0` decide nothing). The stipend rule applies to `TSTORE`s that can actually run.
 - **Unchecked call return** — some path executes the call and ends
   successfully without the success flag ever reaching a branch, store, hash,
   log, call argument or return. Transforming the flag (`iszero(ok)`,
@@ -225,7 +226,8 @@ addresses on the stack so internal-function returns resolve:
   pointer, so there length alone decides. Writing over the copy with
   `MSTORE` only inside PUSH operands — how solc fills immutables, at
   `add(0, k)` or `add(p, k)` from the free-memory pointer — keeps it the
-  analysed runtime; a write onto an opcode, or one whose place cannot be
+  analysed runtime, with those PUSHes taken as unknown values rather than
+  their zero placeholders, so a branch on an immutable is explored both ways; a write onto an opcode, or one whose place cannot be
   related to the copy, gets it analysed anyway but reported as
   `DEPLOYED_NOT_ANALYZED` (modified), and so does one partly overwritten by
   `CALLDATACOPY`, `EXTCODECOPY`, `RETURNDATACOPY` or `MCOPY`. A region the
@@ -421,7 +423,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (165)
+cargo test                          # Rust: assembler, detectors, selectors (168)
 python3 python/test_hinsdale.py     # Python wrapper (11)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

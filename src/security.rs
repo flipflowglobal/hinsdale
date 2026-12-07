@@ -444,7 +444,21 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
             let mut bytes = code[start..off.saturating_add(len).min(code.len()).max(start)].to_vec();
             let padded = bytes.len() < len;
             bytes.resize(len, 0);
-            let sub = analyze_at_depth(&crate::disasm::disassemble(&bytes), depth + 1);
+            // Immutables: operands the constructor patched hold values that
+            // are not in these bytes. Push them as unknown, so a branch on
+            // one is explored both ways instead of pruned by the placeholder.
+            let mut sub_dis = crate::disasm::disassemble(&bytes);
+            if let Some(ranges) = facts.patched_operands.get(&(off, len)) {
+                for ins in &mut sub_dis.instructions {
+                    let n = crate::opcodes::push_size(ins.opcode) as usize;
+                    let (lo, hi) = (ins.offset + 1, ins.offset + 1 + n);
+                    if n > 0 && ranges.iter().any(|&(a, b)| a < hi && lo < b) {
+                        ins.imm = None;
+                        ins.imm_u256 = None;
+                    }
+                }
+            }
+            let sub = analyze_at_depth(&sub_dis, depth + 1);
             for mut f in sub.findings {
                 f.offset = f.offset.map(|o| o.saturating_add(off));
                 // Code the constructor also runs is analysed in both roles;

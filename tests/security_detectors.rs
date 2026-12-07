@@ -11,7 +11,7 @@
 //! ReentrantVault scored 0, UncheckedCall's flaw went unseen, and
 //! TimestampGate reported a CREATE2 that existed only in its metadata hash.
 
-use hinsdale::asm::assemble;
+use hinsdale::asm::{assemble, assemble_unchecked};
 use hinsdale::security::{analyze_security, SecurityReport, Severity};
 use hinsdale::disasm::disassemble;
 
@@ -2256,4 +2256,84 @@ fn a_shared_helper_finding_is_reported_once() {
     ");
     let n = r.findings.iter().filter(|f| f.pattern == "TIMESTAMP_DEPENDENCY").count();
     assert_eq!(n, 1, "got {:?}", patterns(&r));
+}
+
+// ── Regressions from the fifteenth Codex review ───────────────────────────
+
+/// Assemble without jump validation: for init code embedding a runtime
+/// whose jumps are relative to the runtime, not to the init code.
+fn report_asm_unchecked(src: &str) -> SecurityReport {
+    let code = assemble_unchecked(src).expect("test program failed to assemble").bytecode;
+    analyze_security(&disassemble(&code))
+}
+
+/// Runtime: PUSH32 <immutable> ; PUSH2 0x0026 ; JUMPI ; STOP ;
+///          JUMPDEST ; CALLER ; SELFDESTRUCT          (41 bytes)
+/// The branch to SELFDESTRUCT is taken only if the immutable is nonzero.
+fn immutable_gated_selfdestruct(patch: &str) -> String {
+    format!("
+        PUSH1 0x29
+        PUSH runtime
+        PUSH0
+        CODECOPY
+        {patch}
+        PUSH1 0x29
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x7f{}61002657005b33ff
+    ", "00".repeat(32))
+}
+
+/// Codex: an immutable patched into a PUSH operand was analysed as its zero
+/// placeholder, so a branch it controls was pruned — here hiding a
+/// SELFDESTRUCT — while coverage read complete.
+#[test]
+fn a_branch_on_a_patched_immutable_is_explored_both_ways() {
+    let r = report_asm_unchecked(&immutable_gated_selfdestruct("
+        CALLER
+        PUSH1 0x01
+        MSTORE              ; fill the immutable (operand bytes 1..33)
+    "));
+    assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+    assert!(r.dataflow_complete);
+}
+
+/// Control: without the patch the operand really is zero, the branch is
+/// never taken, and the SELFDESTRUCT is dead code.
+#[test]
+fn an_unpatched_zero_operand_still_prunes_its_branch() {
+    let r = report_asm_unchecked(&immutable_gated_selfdestruct(""));
+    assert!(!has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}
+
+/// Codex: comparing a slot's value with itself (`SLOAD; DUP1; EQ`) is
+/// always true; branching on it checks nothing, so it must not make the slot
+/// a guard and excuse the write after the call.
+#[test]
+fn a_tautological_check_is_not_a_guard_check() {
+    for (name, check) in [
+        ("x == x", "DUP1\nEQ\nISZERO"),
+        ("x * 0", "PUSH0\nMUL"),
+        ("x < 0", "PUSH0\nSWAP1\nLT"),
+        ("x % 1", "PUSH1 0x01\nSWAP1\nMOD"),
+    ] {
+        let r = report_asm(&format!("
+            PUSH1 0x02
+            SLOAD
+            {check}
+            PUSH fail
+            JUMPI           ; never taken: decides nothing
+            PUSH1 0x02
+            PUSH1 0x02
+            SSTORE
+            {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+            PUSH1 0x01
+            PUSH1 0x02
+            SSTORE          ; not a guard release
+            STOP
+            {FAIL_BLOCK}
+        "));
+        assert!(has(&r, "SSTORE_AFTER_CALL"), "{name}: got {:?}", patterns(&r));
+    }
 }
