@@ -2004,6 +2004,9 @@ fn a_transient_guard_does_not_excuse_a_storage_write_at_the_same_slot() {
 #[test]
 fn stipend_call_can_reenter_when_the_code_uses_tstore() {
     let r = report_asm(&format!("
+        CALLVALUE
+        PUSH other
+        JUMPI               ; a reachable path uses transient storage
         PUSH0
         PUSH0
         PUSH0
@@ -2068,4 +2071,189 @@ fn solc_constructors_filling_immutables_stay_complete() {
         assert!(!has(&r, "DEPLOYED_NOT_ANALYZED"), "{name}: got {:?}", patterns(&r));
         assert!(r.dataflow_complete, "{name}: coverage incomplete");
     }
+}
+
+// ── Regressions from the fourteenth Codex review ──────────────────────────
+
+/// Codex: the stipend rule looked for TSTORE anywhere in the bytes, so an
+/// unreachable TSTORE turned a 2300-gas call into a reentrancy finding.
+#[test]
+fn unreachable_tstore_does_not_affect_the_stipend_rule() {
+    let r = report_asm(&format!("
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        PUSH0
+        CALLER
+        PUSH2 0x08fc        ; 2300 gas
+        CALL
+        {REQUIRE_SUCCESS}
+        PUSH0
+        PUSH0
+        CALLDATALOAD
+        SSTORE
+        STOP
+        {FAIL_BLOCK}
+    unreachable:
+        JUMPDEST            ; no jump reaches this
+        PUSH1 0x01
+        PUSH0
+        TSTORE
+        STOP
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: a slot read and discarded (`SLOAD; POP`) counted as a guard's
+/// entry check, so a different constant written to it after the call was
+/// excused as a guard release. Nothing stops re-entry here.
+#[test]
+fn a_read_that_decides_nothing_is_not_a_guard_check() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        SLOAD
+        POP                 ; read, then ignored
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE              ; not a guard release: nothing was checked
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Control: a read that decides a branch through a comparison and a mask —
+/// as packed storage does — is the entry check.
+#[test]
+fn a_masked_and_compared_read_is_a_guard_check() {
+    let r = report_asm(&format!("
+        PUSH1 0x02
+        SLOAD
+        PUSH1 0xff
+        AND
+        PUSH1 0x02
+        EQ
+        PUSH fail
+        JUMPI               ; entered → revert
+        PUSH1 0x02
+        PUSH1 0x02
+        SSTORE
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH1 0x02
+        SSTORE              ; released
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(!has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: wide slot keys were compared by a 64-bit hash, so a collision
+/// could pass one slot off as another. Distinct wide values must never be
+/// the same slot, here even when they differ only in the last bit.
+#[test]
+fn nearly_equal_wide_slots_are_different_slots() {
+    let a = format!("0x{}00", "ab".repeat(31));
+    let b = format!("0x{}01", "ab".repeat(31));
+    let r = report_asm(&format!("
+        PUSH32 {a}
+        SLOAD
+        PUSH fail
+        JUMPI
+        PUSH1 0x02
+        PUSH32 {a}
+        SSTORE              ; guard on slot a
+        {CALL_ALL_GAS} {REQUIRE_SUCCESS}
+        PUSH1 0x01
+        PUSH32 {b}
+        SSTORE              ; slot b: not the guard
+        STOP
+        {FAIL_BLOCK}
+    "));
+    assert!(has(&r, "SSTORE_AFTER_CALL"), "got {:?}", patterns(&r));
+}
+
+/// Codex: a CALLDATACOPY over a copied runtime removed the copy, and since
+/// CALLDATACOPY also reads calldata, the return then fell through every
+/// check: neither analysed nor reported.
+#[test]
+fn a_calldatacopy_over_the_copy_is_reported() {
+    let r = report_asm("
+        PUSH1 0x02
+        PUSH runtime
+        PUSH0
+        CODECOPY
+        PUSH1 0x01
+        PUSH0
+        PUSH0
+        CALLDATACOPY        ; overwrite byte 0 with calldata (or zero padding)
+        PUSH1 0x02
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x33ff
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "still analysed as copied: {:?}", patterns(&r));
+    assert!(has(&r, "DEPLOYED_NOT_ANALYZED"), "got {:?}", patterns(&r));
+    assert!(!r.dataflow_complete);
+}
+
+/// Codex: a deployed region that init code also partly executes (a shared
+/// helper) was skipped entirely, hiding its other blocks' findings.
+#[test]
+fn a_region_partly_run_by_init_code_is_still_analysed() {
+    let r = report_asm("
+        PUSH back
+        PUSH helper
+        JUMP                ; init calls a helper that lies in the runtime
+    back:
+        JUMPDEST
+        PUSH1 0x05
+        PUSH runtime
+        PUSH0
+        CODECOPY
+        PUSH1 0x05
+        PUSH0
+        RETURN
+    runtime:
+        .byte 0x33ff        ; CALLER; SELFDESTRUCT — never run by init
+    helper:
+        JUMPDEST
+        JUMP                ; returns to `back`
+    ");
+    assert!(has(&r, "SELFDESTRUCT"), "got {:?}", patterns(&r));
+}
+
+/// Code the constructor runs and also deploys is analysed in both roles,
+/// but a finding at one place is reported once.
+#[test]
+fn a_shared_helper_finding_is_reported_once() {
+    let r = report_asm("
+        PUSH back
+        PUSH helper
+        JUMP
+    back:
+        JUMPDEST
+        PUSH1 0x06
+        PUSH helper
+        PUSH0
+        CODECOPY
+        PUSH1 0x06
+        PUSH0
+        RETURN
+    helper:
+        JUMPDEST
+        TIMESTAMP
+        ISZERO              ; a timestamp comparison, run by both
+        POP
+        JUMP
+        STOP
+    ");
+    let n = r.findings.iter().filter(|f| f.pattern == "TIMESTAMP_DEPENDENCY").count();
+    assert_eq!(n, 1, "got {:?}", patterns(&r));
 }

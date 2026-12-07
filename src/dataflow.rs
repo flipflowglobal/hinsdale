@@ -221,10 +221,15 @@ enum V {
     /// not is no "checked" question.
     Created(u32, Pol),
     /// A constant too wide for `Const` (PUSH9..PUSH32 above 2^64), known by
-    /// a hash of its value: enough to tell one storage slot from another —
-    /// ERC-7201 and OpenZeppelin transient-guard slots are keccak hashes —
-    /// though not to compute with.
-    Word(u64),
+    /// an id interned per distinct value: equal ids are exactly equal values.
+    /// Enough to tell one storage slot from another — ERC-7201 and
+    /// OpenZeppelin transient-guard slots are keccak hashes — though not to
+    /// compute with.
+    Word(u32),
+    /// The value SLOAD/TLOAD read from a constant slot, or anything computed
+    /// from it alone. Branching on it is the entry check a reentrancy guard
+    /// needs; reading the slot and discarding the value is not.
+    Read(Slot),
     /// The free-memory pointer read by the MLOAD at instruction `.0`, plus a
     /// constant `.1`. Only on paths that never read calldata — init code —
     /// and only while it points into a region copied on the path, so a
@@ -445,7 +450,8 @@ struct State {
     /// Guard candidates: (slot, value) constant writes made before any
     /// re-entrant call, to a constant slot this path had already read.
     pre_slots:  Vec<(Slot, u64)>,
-    /// Constant slots read on this path (the guard's entry check).
+    /// Constant slots whose value decided a branch on this path (the
+    /// guard's entry check: `require(status != ENTERED)`).
     sloaded:    Vec<Slot>,
     /// External calls executed on this path, and those whose success flag
     /// this path consumed. Sorted, deduplicated.
@@ -481,23 +487,30 @@ struct State {
 /// A constant storage or transient-storage slot: (kind, key). Bit 0 of kind
 /// is set for transient storage — a separate address space, so TSTORE to
 /// slot 0 says nothing about SSTORE slot 0 — and bit 1 when the key is a
-/// `V::Word` hash rather than the value itself.
+/// `V::Word` id rather than the value itself.
 type Slot = (u8, u64);
 
 fn slot_of(key: V, transient: bool) -> Option<Slot> {
     match key {
         V::Const(k) => Some((transient as u8, k)),
-        V::Word(h)  => Some((transient as u8 | 2, h)),
+        V::Word(id) => Some((transient as u8 | 2, id as u64)),
         _ => None,
     }
 }
 
-/// Identity of a wide PUSH value: its hex digits without leading zeros, so
-/// PUSH20 x and PUSH32 x agree.
-fn word_key(hex: &str) -> u64 {
-    let mut h = FxHasher::default();
-    hex.trim_start_matches("0x").trim_start_matches('0').hash(&mut h);
-    h.finish()
+/// Intern each wide PUSH value: one id per distinct value, compared by the
+/// full hex digits (leading zeros dropped, so PUSH20 x and PUSH32 x agree).
+/// Indexed by instruction; u32::MAX where there is none.
+fn intern_words(dis: &Disassembly) -> Vec<u32> {
+    let mut ids: FxHashMap<String, u32> = FxHashMap::default();
+    dis.instructions.iter().map(|ins| match (&ins.imm, ins.imm_u256, ins.truncated) {
+        (Some(hex), None, false) => {
+            let key = hex.trim_start_matches("0x").trim_start_matches('0').to_ascii_lowercase();
+            let next = ids.len() as u32;
+            *ids.entry(key).or_insert(next)
+        }
+        _ => u32::MAX,
+    }).collect()
 }
 
 /// Where a copy sits in memory: at a constant offset, at a constant offset
@@ -617,7 +630,12 @@ impl State {
                 let at = args.iter().position(|v| matches!(v, V::Call(..))).unwrap_or(0);
                 V::Call(id, pol.through(op, args, at))
             }
-            _ => otherwise,
+            // A comparison or mask of one slot's value with constants is still
+            // that slot's check (`status == 2`, `slot & 0xff`).
+            _ => match args.iter().find(|v| matches!(v, V::Read(_))) {
+                Some(r) if args.iter().all(|v| v == r || matches!(v, V::Const(_) | V::Word(_))) => *r,
+                _ => otherwise,
+            },
         }
     }
 
@@ -656,7 +674,7 @@ impl State {
     /// nothing can be ruled out or in; copies stay, and a RETURN that matches
     /// several of them deploys each (see `record_return`). MSTORE is not a
     /// bulk write: solc patches immutables into the copied runtime with it.
-    fn overwrite(&mut self, dest: V, len: V) {
+    fn overwrite(&mut self, dest: V, len: V, replaces: bool) {
         if len == V::Const(0) {
             return;
         }
@@ -668,7 +686,16 @@ impl State {
                 // of it (everything from `at` up, when the length is unknown).
                 Some(rel) => {
                     let end = width.map_or(i128::MAX, |w| rel + w as i128);
-                    end <= 0 || rel >= c.2 as i128
+                    let missed = end <= 0 || rel >= c.2 as i128;
+                    // A new CODECOPY there replaces it (and is remembered in
+                    // its place). Anything else leaves it partly there but
+                    // changed: still the best reading, reported as modified,
+                    // never silently gone.
+                    if !missed && !replaces {
+                        c.3 = true;
+                        return true;
+                    }
+                    missed
                 }
                 // Unrelated places: it may or may not have been hit.
                 None => {
@@ -729,9 +756,11 @@ struct Interp<'a> {
     gaps:       FxHashMap<(Option<u64>, Option<u64>), GapReason>,
     /// The raw bytes, for checking what a memory write lands on in a copy.
     code:       Vec<u8>,
-    /// The code contains TSTORE, so a re-entrant frame on a 2300-gas stipend
-    /// can still change state.
+    /// A TSTORE can run, so a re-entrant frame on a 2300-gas stipend can
+    /// still change state.
     has_tstore: bool,
+    /// Per instruction: the interned id of a wide PUSH value (`V::Word`).
+    word_ids:   Vec<u32>,
     /// Per copied region (code offset, length): which bytes are PUSH data.
     operand_masks: FxHashMap<(u64, u64), Vec<bool>>,
 }
@@ -918,7 +947,7 @@ impl<'a> Interp<'a> {
                     0x5f => st.stack.push(V::Const(0)),
                     0x60..=0x7f => st.stack.push(match (ins.truncated, ins.imm_u256, &ins.imm) {
                         (false, Some(n), _)        => V::Const(n),
-                        (false, None, Some(hex))   => V::Word(word_key(hex)),
+                        (false, None, Some(_))     => V::Word(self.word_ids[st.pc]),
                         _                          => V::Unknown,
                     }),
                     0x80..=0x8f => {
@@ -968,6 +997,8 @@ impl<'a> Interp<'a> {
                         let b = st.pop();
                         let out = if let Some(V::Call(..)) = st.call_in(&[a, b]) {
                             st.pure(op, &[a, b], V::Unknown)
+                        } else if matches!(a, V::Read(_)) || matches!(b, V::Read(_)) {
+                            st.pure(op, &[a, b], V::Unknown)
                         } else if a == V::Calldata || b == V::Calldata {
                             V::Calldata
                         } else if op == 0x02 {
@@ -994,12 +1025,12 @@ impl<'a> Interp<'a> {
                     0x54 | 0x5c => {                                // SLOAD, TLOAD
                         let key = st.pop();
                         st.consume(key);
-                        if let Some(k) = slot_of(key, op == 0x5c) {
-                            if st.sloaded.len() < MAX_PRE_SLOTS {
-                                insert_sorted(&mut st.sloaded, k);
-                            }
-                        }
-                        st.stack.push(V::Unknown);
+                        // The slot counts as checked only once its value
+                        // decides a branch (see JUMPI).
+                        st.stack.push(match slot_of(key, op == 0x5c) {
+                            Some(k) => V::Read(k),
+                            None => V::Unknown,
+                        });
                     }
 
                     // ── storage writes ──────────────────────────────────
@@ -1149,6 +1180,11 @@ impl<'a> Interp<'a> {
                         let target = st.pop();
                         let cond = st.pop();
                         st.consume_branch(cond);
+                        if let V::Read(k) = cond {
+                            if st.sloaded.len() < MAX_PRE_SLOTS {
+                                insert_sorted(&mut st.sloaded, k);
+                            }
+                        }
 
                         let take   = !matches!(cond, V::Const(0));
                         let fall   = !matches!(cond, V::Const(c) if c != 0);
@@ -1243,7 +1279,7 @@ impl<'a> Interp<'a> {
                         for v in [dest, src, len] {
                             st.consume(v);
                         }
-                        st.overwrite(dest, len);
+                        st.overwrite(dest, len, true);
                         if let (V::Const(o), V::Const(l)) = (src, len) {
                             if st.copies.len() < MAX_COPIES_PER_PATH {
                                 insert_sorted(&mut st.copies, (mem_of(dest), o, l, false));
@@ -1257,7 +1293,7 @@ impl<'a> Interp<'a> {
                         for v in [dest, src, len] {
                             st.consume(v);
                         }
-                        st.overwrite(dest, len);
+                        st.overwrite(dest, len, false);
                         if len != V::Const(0) {
                             st.mem_tainted = true;
                         }
@@ -1273,7 +1309,7 @@ impl<'a> Interp<'a> {
                         for v in [dest, src, len] {
                             st.consume(v);
                         }
-                        st.overwrite(dest, len);
+                        st.overwrite(dest, len, false);
                     }
                     0x51 => {                                       // MLOAD
                         let off = st.pop();
@@ -1397,12 +1433,13 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         }
     }
 
-    let mut it = Interp {
+    let word_ids = intern_words(dis);
+    let build = |has_tstore: bool| Interp {
         dis,
-        index_of,
+        index_of: index_of.clone(),
         jumpdests: dis.jumpdests.iter().copied().collect(),
-        call_id,
-        calls,
+        call_id: call_id.clone(),
+        calls: calls.clone(),
         reentrancy: FxHashSet::default(),
         reached: vec![false; n_ins],
         unresolved: 0,
@@ -1410,11 +1447,26 @@ pub fn analyze(dis: &Disassembly) -> Facts {
         deploys: FxHashSet::default(),
         gaps: FxHashMap::default(),
         code: code.clone(),
-        has_tstore: dis.instructions.iter().any(|i| i.opcode == 0x5d),
+        has_tstore,
+        word_ids: word_ids.clone(),
         operand_masks: FxHashMap::default(),
     };
+    // Whether a stipend call can re-enter depends on whether a TSTORE can
+    // run, which only exploration shows. Explore assuming not; if a TSTORE
+    // was reached — or exploration was incomplete and the code has one at
+    // all — explore again with stipend calls as interactions. Control flow
+    // is the same either way; only which writes follow an interaction
+    // changes.
+    let mut it = build(false);
     if n_ins > 0 {
         it.run();
+        let tstore = |i: &crate::disasm::Instruction| i.opcode == 0x5d;
+        let reached = dis.instructions.iter().zip(&it.reached).any(|(i, r)| *r && tstore(i));
+        let unsure = !(it.complete && it.unresolved == 0) && dis.instructions.iter().any(tstore);
+        if reached || unsure {
+            it = build(true);
+            it.run();
+        }
     }
 
     // When exploration finished with every jump resolved, the interpreter's
@@ -1462,11 +1514,11 @@ pub fn analyze(dis: &Disassembly) -> Facts {
             });
             continue;
         }
-        let executed_here = dis.instructions.iter().zip(&it.reached)
-            .any(|(ins, r)| *r && ins.offset >= off && ins.offset < end);
-        if !executed_here {
-            deployed.push((off, len));
-        }
+        // Analysed even when init code also runs part of it (a shared
+        // helper): what is returned is deployed, whatever else it is. A
+        // constructor that returns itself is followed until the nesting
+        // limit, which is reported.
+        deployed.push((off, len));
     }
     deployed.sort_unstable();
 

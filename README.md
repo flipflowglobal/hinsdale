@@ -198,7 +198,9 @@ addresses on the stack so internal-function returns resolve:
 
   Guards are recognised in either kind of storage, each its own address
   space, and at 32-byte slots such as OpenZeppelin's ERC-7201 and
-  transient-guard slots, which are told apart by a hash of their value.
+  transient-guard slots, compared by their full value. The entry check must
+  be real: the slot's value has to decide a branch (`SLOAD; POP` is not a
+  check). The stipend rule applies to `TSTORE`s that can actually run.
 - **Unchecked call return** — some path executes the call and ends
   successfully without the success flag ever reaching a branch, store, hash,
   log, call argument or return. Transforming the flag (`iszero(ok)`,
@@ -225,8 +227,11 @@ addresses on the stack so internal-function returns resolve:
   `add(0, k)` or `add(p, k)` from the free-memory pointer — keeps it the
   analysed runtime; a write onto an opcode, or one whose place cannot be
   related to the copy, gets it analysed anyway but reported as
-  `DEPLOYED_NOT_ANALYZED` (modified). A copy overwritten by a later bulk
-  memory write is forgotten; when memory offsets are unknown and several
+  `DEPLOYED_NOT_ANALYZED` (modified), and so does one partly overwritten by
+  `CALLDATACOPY`, `EXTCODECOPY`, `RETURNDATACOPY` or `MCOPY`. A region the
+  constructor also runs part of is still analysed as deployed code; a
+  finding at one place is reported once. A copy replaced by a later
+  `CODECOPY` is forgotten; when memory offsets are unknown and several
   copies could fill the returned interval, each is analysed. A copy that runs past the end of
   the code is zero-padded, as `CODECOPY` does, and analysed padded. Returned bytes no single copy explains are not
   reconstructed — a runtime assembled from several copies, or one built
@@ -416,7 +421,7 @@ for fn in r.functions:
 ## Testing
 
 ```bash
-cargo test                          # Rust: assembler, detectors, selectors (158)
+cargo test                          # Rust: assembler, detectors, selectors (165)
 python3 python/test_hinsdale.py     # Python wrapper (11)
 node contracts/scripts/verify-asm.mjs     # assembler output in a real EVM
 node contracts/scripts/verify-local.mjs   # receiver contract in a real EVM

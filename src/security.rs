@@ -447,6 +447,12 @@ fn analyze_at_depth(disasm: &Disassembly, depth: usize) -> SecurityReport {
             let sub = analyze_at_depth(&crate::disasm::disassemble(&bytes), depth + 1);
             for mut f in sub.findings {
                 f.offset = f.offset.map(|o| o.saturating_add(off));
+                // Code the constructor also runs is analysed in both roles;
+                // report a finding at one place once.
+                if f.offset.is_some()
+                    && findings.iter().any(|g| g.pattern == f.pattern && g.offset == f.offset) {
+                    continue;
+                }
                 f.description = format!(
                     "{} [in the deployed runtime: {len} bytes at 0x{off:04x}{}]",
                     f.description,
