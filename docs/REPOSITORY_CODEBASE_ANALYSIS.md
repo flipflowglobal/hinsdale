@@ -13,7 +13,7 @@ Generated repository inventory.
 │   └── _hinsdale.pyx
 ├── docs
 │   └── REPOSITORY_CODEBASE_ANALYSIS.md
-├── install_hinsdale.txt
+├── install_hinsdale.sh
 ├── python
 │   ├── hinsdale.py
 │   └── hinsdale_cy.py
@@ -42,7 +42,7 @@ Generated repository inventory.
 ./target/CACHEDIR.TAG
 ./Cargo.toml
 ./cython/_hinsdale.pyx
-./install_hinsdale.txt
+./install_hinsdale.sh
 ./python/hinsdale.py
 ./python/hinsdale_cy.py
 ./src/opcodes.rs

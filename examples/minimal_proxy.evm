@@ -1,0 +1,43 @@
+; EIP-1167 minimal proxy — 45 bytes of runtime code.
+;
+; Forwards every call to a fixed implementation by DELEGATECALL, relaying
+; calldata in and return data out, and bubbling reverts. This is the canonical
+; clone runtime deployed millions of times on mainnet; assembling this file
+; must reproduce it byte for byte.
+;
+; The implementation address below is the HinsdaleReceiver for owner
+; 0x49Bd5CacB8402DA3Bf30EC9F21500846B6a8E8aE. Change it for your own target.
+;
+; RETURNDATASIZE is used throughout as a one-byte source of zero: before any
+; external call it is always 0, and 0x3d is a byte shorter than PUSH1 0x00.
+
+  CALLDATASIZE            ; [cds]
+  RETURNDATASIZE          ; [cds, 0]
+  RETURNDATASIZE          ; [cds, 0, 0]
+  CALLDATACOPY            ; mem[0..cds] = calldata;  []
+
+  RETURNDATASIZE          ; [0]                      retSize   = 0
+  RETURNDATASIZE          ; [0, 0]                   retOffset = 0
+  RETURNDATASIZE          ; [0, 0, 0]                argsSize placeholder
+  CALLDATASIZE            ; [0, 0, 0, cds]           argsSize  = cds
+  RETURNDATASIZE          ; [0, 0, 0, cds, 0]        argsOffset = 0
+  PUSH20 0xeB5eC256972DbD4C9f02Ef3231e9e1be90278337   ; implementation
+  GAS                     ; forward all remaining gas
+  DELEGATECALL            ; [0, 0, success]
+
+  RETURNDATASIZE          ; [0, 0, success, rds]
+  DUP3                    ; [0, 0, success, rds, 0]
+  DUP1                    ; [0, 0, success, rds, 0, 0]
+  RETURNDATACOPY          ; mem[0..rds] = returndata;  [0, 0, success]
+  SWAP1                   ; [0, success, 0]
+  RETURNDATASIZE          ; [0, success, 0, rds]
+  SWAP2                   ; [0, rds, 0, success]
+
+  PUSH success            ; assembler resolves this to 0x2b and checks the
+  JUMPI                   ; target really is a JUMPDEST
+
+  REVERT                  ; bubble the implementation's revert data verbatim
+
+success:
+  JUMPDEST
+  RETURN                  ; return the implementation's return data verbatim

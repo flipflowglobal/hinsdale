@@ -78,3 +78,42 @@ contract TimestampGate {
         return block.timestamp >= unlockAt;
     }
 }
+
+// ============================================================================
+//  STIPEND CASES — one safe control, one reentrant. Never deploy either.
+// ============================================================================
+
+/// @dev SAFE — must NOT be reported. transfer() hands the callee exactly 2300
+///      gas whatever the value (solc passes gas = iszero(v) * 2300, and the
+///      EVM adds the 2300 stipend only when v != 0). That is too little to
+///      re-enter and write storage, so the write after it is not reentrancy.
+contract TransferThenWrite {
+    mapping(address => uint256) public credit;
+
+    function payParam(address payable to, uint256 amount) external {
+        to.transfer(amount);
+        credit[to] = 1;
+    }
+
+    function payValue() external payable {
+        payable(msg.sender).transfer(msg.value);
+        credit[msg.sender] = 1;
+    }
+
+    function payStored(address payable to) external {
+        to.transfer(credit[to]);
+        credit[to] = 0;
+    }
+}
+
+/// @dev Reentrant despite the gas limit: with a nonzero value the EVM adds a
+///      2300 stipend ON TOP of `gas: 2300`, so the callee gets up to 4600.
+contract GasLimitedValueCall {
+    mapping(address => uint256) public credit;
+
+    function pay(address to, uint256 amount) external {
+        (bool ok, ) = to.call{value: amount, gas: 2300}("");
+        require(ok);
+        credit[to] = 1;
+    }
+}

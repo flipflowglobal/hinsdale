@@ -15,6 +15,10 @@ pub struct Instruction {
     pub category: String,
     pub stack_in: i8,
     pub stack_out:i8,
+    /// True when a PUSH's immediate runs past the end of the code. `imm` then
+    /// holds the bytes that *are* present (possibly none) and `imm_u256` is
+    /// None, because a partial immediate is not a value.
+    pub truncated: bool,
 }
 
 /// Full disassembly result.
@@ -26,7 +30,8 @@ pub struct Disassembly {
     pub instruction_count: usize,
 }
 
-/// Disassemble raw bytes (parallel-capable over chunks, merged here).
+/// Disassemble raw bytes in a single linear sweep. Accounts for every input
+/// byte, including a PUSH immediate cut short by the end of the code.
 pub fn disassemble(bytecode: &[u8]) -> Disassembly {
     let mut instructions = Vec::with_capacity(bytecode.len() / 2);
     let mut jumpdests: Vec<usize> = Vec::new();
@@ -37,20 +42,33 @@ pub fn disassemble(bytecode: &[u8]) -> Disassembly {
         let op   = lookup(byte);
         let imm_len = push_size(byte) as usize;
 
-        let (imm_hex, imm_u64) = if imm_len > 0 && i + 1 + imm_len <= bytecode.len() {
-            let raw = &bytecode[i + 1 .. i + 1 + imm_len];
-            let hex = hex::encode(raw);
-            // Parse into u64 if ≤ 8 bytes
-            let num: Option<u64> = if imm_len <= 8 {
-                let mut buf = [0u8; 8];
-                buf[8 - imm_len..].copy_from_slice(raw);
-                Some(u64::from_be_bytes(buf))
-            } else {
-                None
-            };
-            (Some(hex), num)
-        } else {
+        // Bytes of immediate actually available. Code can end mid-instruction —
+        // in real contracts the trailing CBOR metadata routinely decodes as a
+        // PUSH whose immediate overruns the end. Those bytes must still be
+        // accounted for, or the disassembly silently loses input.
+        let avail = (bytecode.len() - i - 1).min(imm_len);
+        let truncated = imm_len > 0 && avail < imm_len;
+
+        let (imm_hex, imm_u64) = if imm_len == 0 {
             (None, None)
+        } else {
+            let raw = &bytecode[i + 1 .. i + 1 + avail];
+            let hex = if raw.is_empty() { None } else { Some(hex::encode(raw)) };
+            // A partial immediate has no numeric value; only a complete one does.
+            // Any width counts as long as the value fits in 64 bits: PUSH32
+            // 0x00…05 is the number 5, and missing it let a jump to it skip
+            // target validation. Leading zero bytes don't change the value.
+            let num: Option<u64> = if truncated {
+                None
+            } else {
+                let significant = &raw[raw.iter().position(|b| *b != 0).unwrap_or(raw.len())..];
+                (significant.len() <= 8).then(|| {
+                    let mut buf = [0u8; 8];
+                    buf[8 - significant.len()..].copy_from_slice(significant);
+                    u64::from_be_bytes(buf)
+                })
+            };
+            (hex, num)
         };
 
         if byte == 0x5b {
@@ -66,9 +84,10 @@ pub fn disassemble(bytecode: &[u8]) -> Disassembly {
             category:  op.category.to_string(),
             stack_in:  op.stack_in,
             stack_out: op.stack_out,
+            truncated,
         });
 
-        i += 1 + imm_len;
+        i += 1 + avail;
     }
 
     let count = instructions.len();

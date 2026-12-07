@@ -17,7 +17,7 @@ Usage:
     r = analyze("608060405234801561000f...")
     print(r.summary())           # one-liner stats
     print(r.pseudo_source)       # decompiled Solidity
-    print(r.risk_score)          # 0-100
+    print(r.risk_score)          # 0-100, or None if not analyzed
     arr = r.instructions_numpy() # numpy structured array — instant
     for fn in r.functions:       # list of FunctionSig
         print(fn.selector, fn.known_name)
@@ -73,7 +73,7 @@ class HinsdaleReport:
     Properties
     ----------
     pseudo_source : str        — decompiled pseudo-Solidity
-    risk_score    : int        — 0-100
+    risk_score    : int or None — 0-100; None if security was not analyzed
     functions     : list       — FunctionSig objects
     findings      : list       — Finding objects
     elapsed_ms    : float      — analysis time

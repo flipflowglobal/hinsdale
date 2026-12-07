@@ -29,6 +29,7 @@ import json
 import os
 import shutil
 import subprocess
+import warnings
 import sys
 import time
 from dataclasses import dataclass, field
@@ -37,7 +38,10 @@ from typing import Optional
 
 # ── Location of the Rust binary ────────────────────────────────────────────
 _HERE       = Path(__file__).parent
-_BINARY     = _HERE / "target" / "release" / "hinsdale-cli"
+# The wrapper lives in python/, but cargo builds into the repository root's
+# target/. This used to point at python/target/, which never exists, so a
+# freshly built binary was ignored and every analysis silently fell back.
+_BINARY     = _HERE.parent / "target" / "release" / "hinsdale-cli"
 _BINARY_ALT = Path(shutil.which("hinsdale-cli") or "") if shutil.which("hinsdale-cli") else None
 
 
@@ -116,7 +120,21 @@ class SecurityReport:
     sstore_count:     int
     sload_count:      int
     call_count:       int
-    risk_score:       int
+    # None when no security analysis ran (Python fallback). Never 0 in that
+    # case: 0 would read as "analyzed and clean".
+    risk_score:       Optional[int]
+    # False in the Python fallback, which scans bytes for a few opcodes but
+    # builds no CFG and runs none of the dataflow-based detectors.
+    analyzed:         bool = True
+    # True only when the Rust dataflow explored every path: no unresolved
+    # jump, no budget hit, no deployed code left unanalysed. When False,
+    # path-based detectors (reentrancy, unchecked returns) may have missed
+    # something, so an empty findings list does not mean "clean". Always
+    # False in the fallback, where no dataflow ran.
+    dataflow_complete: bool = False
+    # Jumps whose target could not be resolved. None in the fallback, which
+    # never looks at jumps.
+    unresolved_jumps:  Optional[int] = None
 
 
 @dataclass
@@ -160,8 +178,19 @@ class HinsdaleReport:
         return self.decompiled.pseudo_source
 
     @property
-    def risk_score(self) -> int:
+    def risk_score(self) -> Optional[int]:
+        """0-100, or None if security analysis did not run (Python fallback).
+
+        Deliberately None rather than 0: comparing it (``r.risk_score > 50``)
+        raises TypeError instead of silently treating an unanalyzed contract
+        as safe.
+        """
         return self.security.risk_score
+
+    @property
+    def analyzed(self) -> bool:
+        """True only if the full Rust analysis produced this report."""
+        return self.security.analyzed
 
     @property
     def functions(self) -> list[FunctionSig]:
@@ -172,6 +201,14 @@ class HinsdaleReport:
         return self.security.findings
 
     def summary(self) -> str:
+        if not self.security.analyzed:
+            return (
+                f"HINSDALE │ {self.metadata.bytecode_len} bytes │ "
+                f"{self.disassembly.instruction_count} instrs │ "
+                f"{len(self.signatures.functions)} fns │ "
+                f"SECURITY NOT ANALYZED (Python fallback — build the Rust "
+                f"binary) │ {self.elapsed_ms:.1f}ms"
+            )
         return (
             f"HINSDALE │ {self.metadata.bytecode_len} bytes │ "
             f"{self.disassembly.instruction_count} instrs │ "
@@ -261,6 +298,10 @@ def _parse_report(data: dict) -> HinsdaleReport:
         sload_count      = se["sload_count"],
         call_count       = se["call_count"],
         risk_score       = se["risk_score"],
+        # Absent from hinsdale-cli builds that predate coverage reporting.
+        # Missing means unknown, so never "complete".
+        dataflow_complete = se.get("dataflow_complete", False),
+        unresolved_jumps  = se.get("unresolved_jumps"),
     )
 
     storage_slots = [
@@ -381,10 +422,16 @@ def _py_fallback(bytecode: bytes) -> HinsdaleReport:
     findings = []
     has_sd = any(x.opcode == 0xff for x in instrs)
     has_dc = any(x.opcode == 0xf4 for x in instrs)
+    # A raw byte scan: it cannot tell code from data, so these may come from
+    # the metadata tail. Kept as a weak signal and labelled as one.
     if has_sd:
-        findings.append(Finding("CRITICAL","SELFDESTRUCT","Contract can self-destruct",None,"SELFDESTRUCT"))
+        findings.append(Finding("CRITICAL", "SELFDESTRUCT byte present",
+            "0xff found by byte scan (fallback) — unverified: may be data, not code",
+            None, "SELFDESTRUCT"))
     if has_dc:
-        findings.append(Finding("HIGH","DELEGATECALL","DELEGATECALL present",None,"DELEGATECALL"))
+        findings.append(Finding("HIGH", "DELEGATECALL byte present",
+            "0xf4 found by byte scan (fallback) — unverified: may be data, not code",
+            None, "DELEGATECALL"))
 
     security = SecurityReport(
         findings=findings, has_selfdestruct=has_sd, has_delegatecall=has_dc,
@@ -393,7 +440,10 @@ def _py_fallback(bytecode: bytes) -> HinsdaleReport:
         sstore_count=sum(1 for x in instrs if x.opcode==0x55),
         sload_count =sum(1 for x in instrs if x.opcode==0x54),
         call_count  =sum(1 for x in instrs if x.opcode==0xf1),
-        risk_score  =min(len(findings)*15, 100),
+        risk_score  =None,        # not analyzed — see SecurityReport.analyzed
+        analyzed    =False,
+        dataflow_complete=False,  # no dataflow ran
+        unresolved_jumps =None,
     )
 
     elapsed_ms = (time.monotonic() - t0) * 1000
@@ -429,14 +479,23 @@ class Hinsdale:
     >>> print(r.pseudo_source)
     """
 
-    def __init__(self, binary: Optional[str] = None):
+    def __init__(self, binary: Optional[str] = None, strict: bool = False):
+        """
+        binary: explicit path to hinsdale-cli. Otherwise $HINSDALE_CLI, then
+                the repository's target/release/, then $PATH.
+        strict: raise instead of falling back to the Python byte scan. Use
+                this anywhere a report's absence of findings will be trusted.
+        """
         self._binary = None
+        self._strict = strict
         candidates = [
             binary,
+            os.environ.get("HINSDALE_CLI"),
             str(_BINARY),
             str(_BINARY_ALT) if _BINARY_ALT else None,
             "hinsdale-cli",
         ]
+        self._searched = [c for c in candidates if c]
         for c in candidates:
             if c and Path(c).exists():
                 self._binary = c
@@ -446,6 +505,20 @@ class Hinsdale:
                 break
 
         self._using_rust = bool(self._binary)
+        if not self._using_rust:
+            self._fallback_notice("hinsdale-cli not found")
+
+    def _fallback_notice(self, why: str) -> None:
+        msg = (
+            f"Hinsdale: {why} (searched: {', '.join(self._searched)}). "
+            "Using the Python fallback, which runs NO security analysis: "
+            "reports will have risk_score=None and analyzed=False. Build it "
+            "with `cargo build --release --bin hinsdale-cli`, or pass "
+            "strict=True to make this an error."
+        )
+        if self._strict:
+            raise RuntimeError(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
     @property
     def backend(self) -> str:
@@ -490,6 +563,7 @@ class Hinsdale:
             return _parse_report(data)
         except FileNotFoundError:
             self._using_rust = False
+            self._fallback_notice(f"binary disappeared: {self._binary}")
             return _py_fallback(raw)
 
     def disasm(self, bytecode: str | bytes) -> list[Instruction]:

@@ -308,26 +308,38 @@ pub extern "C" fn hins_batch_analyze(
 
     let inputs: &[BytecodeSlice] = unsafe { std::slice::from_raw_parts(slices, count) };
 
-    // Analyze all in parallel via rayon
+    // Analyze all in parallel via rayon.
+    //
+    // A raw pointer is not `Send`, so the parallel section must not produce one:
+    // rayon's `collect` requires the item type to be `Send`. `HinsdaleCtx` owns
+    // only plain data, so `Box<HinsdaleCtx>` is `Send` and crosses the thread
+    // boundary safely. Ownership is converted to raw pointers afterwards, on the
+    // calling thread, which is cheap — the analysis is the expensive part and it
+    // stays parallel.
     use rayon::prelude::*;
-    let results: Vec<*mut HinsdaleCtx> = inputs
+    let analysed: Vec<Option<Box<HinsdaleCtx>>> = inputs
         .par_iter()
         .map(|s| {
             if s.ptr.is_null() || s.len == 0 {
-                return std::ptr::null_mut();
+                return None;
             }
             let slice  = unsafe { std::slice::from_raw_parts(s.ptr, s.len) };
             let report = analyze(slice);
-            Box::into_raw(Box::new(HinsdaleCtx(report)))
+            Some(Box::new(HinsdaleCtx(report)))
         })
         .collect();
 
-    // Copy results into caller-provided output array
-    for (i, ctx_ptr) in results.iter().enumerate() {
-        unsafe { *out_ctxs.add(i) = *ctx_ptr; }
+    // Hand ownership to the caller, who frees each non-null ctx with hins_free.
+    let n = analysed.len();
+    for (i, ctx) in analysed.into_iter().enumerate() {
+        let ptr = match ctx {
+            Some(b) => Box::into_raw(b),
+            None    => std::ptr::null_mut(),
+        };
+        unsafe { *out_ctxs.add(i) = ptr; }
     }
 
-    results.len() as u32
+    n as u32
 }
 
 // ── Streaming chunk disasm (for huge bytecodes) ───────────────────────────
