@@ -1,12 +1,12 @@
 # HinsdaleReceiver on Arbitrum One — explorer verification inputs
 
 Everything Arbiscan needs to verify the receiver's source code, for owner
-`0x49Bd5CacB8402DA3Bf30EC9F21500846B6a8E8aE`.
+`0x750d4CB51aa2f0642bca974f6AC05f551b5bC618`.
 
 | | |
 |---|---|
 | Network | Arbitrum One (chain ID 42161) |
-| Address | `0xeB5eC256972DbD4C9f02Ef3231e9e1be90278337` (CREATE2) |
+| Address | `0x25FF46c8ED710D509B723c0B2a89237668573dCC` (CREATE2) |
 | Factory | `0x4e59b44847b379578588920cA78FbF26c0B4956C` (deterministic deployment proxy) |
 | Salt | `0xbf75767d38d2b74155a298fcc32d84e78251c0f832cf8ff95376dd8702694f04` = keccak256("hinsdale.receiver.v1") |
 | Compiler | v0.8.26+commit.8a97fa7a, optimizer on, 1,000,000 runs, EVM cancun |
